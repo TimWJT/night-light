@@ -1,5 +1,6 @@
 import './startup.js';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { getVersion } from '@tauri-apps/api/app';
 import { check as checkUpdate } from '@tauri-apps/plugin-updater';
 import { relaunch } from '@tauri-apps/plugin-process';
@@ -488,7 +489,7 @@ async function syncKeepOnClose(keep) {
   }
 }
 
-function applyEffect(effectId, announce = true, { preserveTimer = false } = {}) {
+function applyEffect(effectId, announce = true, { preserveTimer = false, refresh = true } = {}) {
   const valid = ['normal', 'movie', 'darkroom', 'grayscale'].includes(effectId) ? effectId : 'normal';
   state.effect = valid;
   if (valid === 'movie') {
@@ -507,8 +508,10 @@ function applyEffect(effectId, announce = true, { preserveTimer = false } = {}) 
     btn.setAttribute('aria-pressed', String(valid !== 'normal'));
     btn.title = `Color effect: ${valid} (e)`;
   }
-  renderSidebar();
-  refreshOutput();
+  if (refresh) {
+    renderSidebar();
+    refreshOutput();
+  }
   if (announce) toast(`Effect: ${valid}`);
 }
 
@@ -527,7 +530,7 @@ function selectPreset(presetId, announce = true) {
   state.nightK = preset.nightK;
   state.mode = 'solar';
   clearPauseAndEnable();
-  if (state.effect !== 'normal') applyEffect('normal', false);
+  if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
   saveValue('activePreset', state.activePreset);
   saveValue('dayK', state.dayK);
   saveValue('sunsetK', state.sunsetK);
@@ -544,7 +547,7 @@ function setQuickTemp(kelvin, announce = true) {
   state.manualK = k;
   state.mode = 'manual';
   clearPauseAndEnable();
-  if (state.effect !== 'normal') applyEffect('normal', false);
+  if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
   saveValue('manualK', k);
   saveValue('mode', 'manual');
   syncControlsFromState();
@@ -555,14 +558,22 @@ function setQuickTemp(kelvin, announce = true) {
 
 function stepKelvin(direction) {
   const nowState = evaluateCurrentOutput();
-  const base = state.mode === 'manual' ? state.manualK : nowState.kelvin;
+  const base = state.mode === 'manual'
+    ? state.manualK
+    : nowState.activeSlot === 'day'
+      ? state.dayK
+      : nowState.activeSlot === 'sunset'
+        ? state.sunsetK
+        : state.nightK;
   const delta = direction * state.stepSize;
   const next = clampNum(base + delta, 1200, 6500, 3400);
+  let appliedK = next;
   if (state.mode === 'manual') {
     state.manualK = next;
     saveValue('manualK', next);
   } else if (nowState.activeSlot === 'day') {
-    state.dayK = clampNum(next, 1900, 6500, 6500);
+    appliedK = clampNum(next, 1900, 6500, 6500);
+    state.dayK = appliedK;
     saveValue('dayK', state.dayK);
   } else if (nowState.activeSlot === 'sunset') {
     state.sunsetK = next;
@@ -572,9 +583,11 @@ function stepKelvin(direction) {
     saveValue('nightK', state.nightK);
   }
   clearPauseAndEnable();
+  if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
   syncControlsFromState();
+  renderSidebar();
   refreshOutput();
-  toast(`${next}K`);
+  toast(`${appliedK}K`);
 }
 
 function togglePower(force) {
@@ -596,8 +609,10 @@ function pauseForOneHour() {
     toast('Resumed schedule');
     return;
   }
+  state.enabled = true;
   state.pauseUntil = Date.now() + 3600 * 1000;
   state.pauseMode = '1h';
+  saveValue('enabled', true);
   saveValue('pauseUntil', state.pauseUntil);
   saveValue('pauseMode', '1h');
   refreshOutput();
@@ -605,14 +620,22 @@ function pauseForOneHour() {
 }
 
 function pauseUntilSunrise() {
+  if (state.pauseMode === 'sunrise' && state.pauseUntil > Date.now()) {
+    clearPauseAndEnable();
+    refreshOutput();
+    toast('Resumed schedule');
+    return;
+  }
   const now = new Date();
   const coords = resolveCoordinates(state.location, now);
   const solar = computeSolarTimes(now, coords.lat, coords.lon, coords.tzOffsetMin);
   const nowMin = currentMinutes(now);
   let minsUntilSunrise = solar.sunrise - nowMin;
   if (minsUntilSunrise <= 0) minsUntilSunrise += 1440;
+  state.enabled = true;
   state.pauseUntil = Date.now() + minsUntilSunrise * 60 * 1000;
   state.pauseMode = 'sunrise';
+  saveValue('enabled', true);
   saveValue('pauseUntil', state.pauseUntil);
   saveValue('pauseMode', 'sunrise');
   refreshOutput();
@@ -724,6 +747,10 @@ let gammaInFlight = false;
 let pendingGammaReq = null;
 let lastAppliedKey = '';
 let activeGammaKey = '';
+// Seq and key of the request behind state.hardwareResult, so a late
+// `gamma-status` event from the native reassert loop can't overwrite a newer result.
+let hardwareSeq = 0;
+let hardwareKey = '';
 
 function formatDriverStatus() {
   if (!IS_NATIVE) return 'Browser Planckian Color-Matrix Preview';
@@ -791,6 +818,8 @@ async function drainGammaQueue() {
               seq,
             });
         if (res && res.stale) continue;
+        hardwareSeq = seq;
+        hardwareKey = req.key;
         if (res && typeof res.applied === 'boolean') {
           state.hardwareActive = res.applied;
           state.hardwareResult = res;
@@ -810,6 +839,25 @@ async function drainGammaQueue() {
   } finally {
     gammaInFlight = false;
   }
+}
+
+/**
+ * The native side re-checks the displays every 5 s and sends `gamma-status`
+ * only when that changes how many show the warmth (a display that failed came
+ * back after sleep, or a monitor was plugged in). Keeps the status line honest
+ * without waiting for the next colour change.
+ */
+function handleGammaStatus(payload) {
+  if (!IS_NATIVE || !payload || typeof payload.seq !== 'number') return;
+  const res = payload.result;
+  if (!res || typeof res.applied !== 'boolean') return;
+  if (payload.seq < hardwareSeq) return; // a newer apply/restore result already arrived
+  state.hardwareActive = res.applied;
+  state.hardwareResult = res;
+  // An apply that reached no display isn't recorded as applied (so it is retried);
+  // once the native side has warmed a display for it, it counts as applied.
+  if (res.applied && payload.seq === hardwareSeq && hardwareKey) lastAppliedKey = hardwareKey;
+  updateHardwareStatusDom();
 }
 
 function pushGammaToHardware(kelvin, brightness, effect, isPaused) {
@@ -917,8 +965,8 @@ function refreshOutput() {
   const out = evaluateCurrentOutput();
   const effKelvin = out.isPaused ? 6500 : Math.round(out.kelvin);
   const effBrightness = out.isPaused ? 100 : out.brightness;
-  // The 24h preview shows the solar curve, so Movie Mode's fixed 4200K steps aside.
-  const effMode = out.isPaused || (state.previewing && state.effect === 'movie') ? 'normal' : state.effect;
+  // The 24h preview shows the solar curve, so active effects step aside.
+  const effMode = out.isPaused || state.previewing ? 'normal' : state.effect;
   // Build from the effective values, so a paused display reads neutral even
   // while an effect such as Darkroom is still selected.
   const ramp = buildGammaRamp(effKelvin, effBrightness, effMode);
@@ -985,10 +1033,11 @@ function refreshOutput() {
   if (btEl) btEl.textContent = formatMinutes(out.bedtime);
 
   // Sliders & swatches
+  const dayDisplayK = state.mode === 'manual' ? state.manualK : state.dayK;
   const daySwatch = $('#swatch-day');
   const sunsetSwatch = $('#swatch-sunset');
   const nightSwatch = $('#swatch-night');
-  if (daySwatch) daySwatch.style.background = kelvinSwatchCss(state.dayK);
+  if (daySwatch) daySwatch.style.background = kelvinSwatchCss(dayDisplayK);
   if (sunsetSwatch) sunsetSwatch.style.background = kelvinSwatchCss(state.sunsetK);
   if (nightSwatch) nightSwatch.style.background = kelvinSwatchCss(state.nightK);
 
@@ -996,7 +1045,7 @@ function refreshOutput() {
   const valSunset = $('#val-sunset');
   const valNight = $('#val-night');
   const valBri = $('#val-brightness');
-  if (valDay) valDay.textContent = `${state.dayK}K`;
+  if (valDay) valDay.textContent = `${dayDisplayK}K`;
   if (valSunset) valSunset.textContent = `${state.sunsetK}K`;
   if (valNight) valNight.textContent = `${state.nightK}K`;
   if (valBri) valBri.textContent = `${state.brightness}%`;
@@ -1005,7 +1054,7 @@ function refreshOutput() {
   const descSunset = $('#desc-sunset');
   const descNight = $('#desc-night');
   const descBri = $('#desc-brightness');
-  if (descDay) descDay.textContent = describeKelvin(state.dayK).split(' ')[0];
+  if (descDay) descDay.textContent = describeKelvin(dayDisplayK).split(' ')[0];
   if (descSunset) descSunset.textContent = describeKelvin(state.sunsetK).split(' ')[0];
   if (descNight) descNight.textContent = describeKelvin(state.nightK).split(' ')[0];
   if (descBri) descBri.textContent = state.brightness === 100 ? 'Full output' : 'Dimmed';
@@ -1083,7 +1132,10 @@ function syncControlsFromState() {
   const sSunset = $('#slider-sunset');
   const sNight = $('#slider-night');
   const sBri = $('#slider-brightness');
-  if (sDay) sDay.value = String(state.dayK);
+  if (sDay) {
+    sDay.min = state.mode === 'manual' ? '1200' : '1900';
+    sDay.value = String(state.mode === 'manual' ? state.manualK : state.dayK);
+  }
   if (sSunset) sSunset.value = String(state.sunsetK);
   if (sNight) sNight.value = String(state.nightK);
   if (sBri) sBri.value = String(state.brightness);
@@ -1217,7 +1269,7 @@ function resetSettings() {
   applyTheme(state.theme, false);
   applyWidth(state.width, false);
   applyFont(state.font, false);
-  applyEffect(state.effect, false);
+  applyEffect(state.effect, false, { refresh: false });
   syncControlsFromState();
   renderSidebar();
   refreshOutput();
@@ -1332,13 +1384,15 @@ function bindEvents() {
 
   // Schedule sliders
   on('#slider-day', 'input', e => {
-    state.dayK = Number(e.target.value);
+    const val = Number(e.target.value);
     if (state.mode === 'manual') {
-      state.manualK = state.dayK;
+      state.manualK = clampNum(val, 1200, 6500, DEFAULTS.manualK);
       saveValue('manualK', state.manualK);
+    } else {
+      state.dayK = clampNum(val, 1900, 6500, DEFAULTS.dayK);
+      saveValue('dayK', state.dayK);
     }
     clearPauseAndEnable();
-    saveValue('dayK', state.dayK);
     refreshOutput();
   });
   on('#slider-sunset', 'input', e => {
@@ -1363,13 +1417,14 @@ function bindEvents() {
   on('#mode-schedule', 'click', returnToSolar);
   on('#mode-manual', 'click', () => {
     const out = evaluateCurrentOutput();
-    state.manualK = out.kelvin;
+    state.manualK = clampNum(Math.round(out.kelvin / 50) * 50, 1200, 6500, DEFAULTS.manualK);
     state.mode = 'manual';
     clearPauseAndEnable();
     saveValue('manualK', state.manualK);
     saveValue('mode', 'manual');
-    applyEffect('normal', false);
+    applyEffect('normal', false, { refresh: false });
     syncControlsFromState();
+    renderSidebar();
     refreshOutput();
     toast(`Manual hold at ${state.manualK}K`);
   });
@@ -1691,7 +1746,7 @@ const boot = (async function boot() {
   applyWidth(state.width, false);
   applyFont(state.font, false);
   toggleOutline(state.outline === 'on');
-  applyEffect(state.effect, false, { preserveTimer: true });
+  applyEffect(state.effect, false, { preserveTimer: true, refresh: false });
   syncControlsFromState();
   renderSidebar();
   bindEvents();
@@ -1704,6 +1759,8 @@ const boot = (async function boot() {
       }
       await invoke('set_keep_gamma_on_exit', { keep: state.keepOnClose });
     } catch { /* ignore in non-desktop fixtures */ }
+
+    listen('gamma-status', (event) => handleGammaStatus(event.payload)).catch(() => {});
 
     try {
       const ver = await getVersion();

@@ -66,7 +66,10 @@ const tpl = await readFile(join(here, 'src/index.html'), 'utf8');
 //     CSP, which matters for desktop security.
 //   dist-standalone/Night Light.html -> everything inlined, the standalone
 //     download that works from file:// with no server and no siblings.
+const STANDALONE_CSP = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'">`;
+
 const inlined = tpl
+  .replace('<meta charset="utf-8">', `<meta charset="utf-8">\n${STANDALONE_CSP}`)
   .replace('/*__STARTUP__*/', () => inlineStartup)
   .replace('/*__CSS__*/', () => bundleCss)
   .replace('/*__JS__*/', () => inlineJs);

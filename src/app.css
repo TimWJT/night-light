@@ -129,17 +129,29 @@ body {
   overflow: hidden;
 }
 
-/* Software window preview tint overlay (simulates Planckian warmth + dimming) */
+/* Software window preview tint & dimming overlays (simulate Planckian warmth + dimming) */
 #tint-overlay {
   position: fixed;
   inset: 0;
   z-index: 300;
   pointer-events: none;
-  background:
-    linear-gradient(rgba(0, 0, 0, var(--dim-alpha)), rgba(0, 0, 0, var(--dim-alpha))),
-    rgba(var(--tint-r), var(--tint-g), var(--tint-b), var(--tint-alpha));
+  background: rgba(var(--tint-r), var(--tint-g), var(--tint-b), var(--tint-alpha));
   mix-blend-mode: multiply;
   transition: background .18s ease;
+}
+#dim-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 301;
+  pointer-events: none;
+  background: rgba(0, 0, 0, var(--dim-alpha));
+  transition: background .18s ease;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) #tint-overlay {
+    mix-blend-mode: screen;
+    background: rgba(var(--tint-r), var(--tint-g), 0, calc(var(--tint-alpha) * 0.42));
+  }
 }
 :root[data-theme="dark"] #tint-overlay {
   mix-blend-mode: screen;

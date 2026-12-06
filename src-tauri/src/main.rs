@@ -28,7 +28,7 @@
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tauri::{Manager, RunEvent, State};
+use tauri::{Emitter, Manager, RunEvent, State};
 
 pub const LUT_LEN: usize = 256;
 
@@ -42,9 +42,23 @@ const LIMIT_SEARCH_STEPS: u32 = 7;
 /// How often the installed ramps are checked against what Windows reports.
 const REASSERT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long to wait before retrying a display whose driver rejected a ramp
+/// (avoids hammering permanently unsupported/HDR displays every 5s while still
+/// recovering from transient failures like UAC prompts or monitor sleep).
+const FAILED_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// A read-back ramp within this distance of what we wrote counts as unchanged
 /// (drivers may round entries).
 const REASSERT_TOLERANCE: u16 = 512;
+
+/// After a resume from sleep or a change in the set of displays, failed
+/// displays are retried on every reassert tick (not every 60s) for this long,
+/// because that is exactly when transient failures clear up.
+const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A wall-clock gap this much longer than `REASSERT_INTERVAL` between two
+/// reassert ticks means the machine was asleep (or the thread was frozen).
+const RESUME_GAP_FACTOR: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Color math
@@ -405,6 +419,17 @@ pub struct GammaApplyResult {
     pub requested: [f64; 3],
 }
 
+/// Sent to the page as `gamma-status` when `reassert` changes how many
+/// displays show the warmth (a failed display recovered, or one was added).
+/// `seq` is the newest request the controller had seen, so the page can drop
+/// an event that arrives after a newer apply result.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GammaStatusEvent {
+    pub seq: u64,
+    pub result: GammaApplyResult,
+}
+
 struct Inner {
     last_seq: u64,
     closing: bool,
@@ -414,15 +439,41 @@ struct Inner {
     dirty: bool,
     /// The last requested multipliers (brightness included), while warmth is on.
     active_request: Option<[f64; 3]>,
-    /// The ramp each display last accepted, used to detect Windows resetting it.
-    installed: Vec<(DisplayId, GammaRamp)>,
+    /// The ramp each display last accepted (and its strength), used to detect
+    /// Windows resetting it.
+    installed: Vec<(DisplayId, GammaRamp, f64)>,
+    /// Displays that rejected every ramp for the current `active_request`, paired
+    /// with the timestamp of the last failure so `reassert` backs off for
+    /// `FAILED_RETRY_COOLDOWN` instead of hammering them every 5s.
+    failed: Vec<(DisplayId, std::time::Instant)>,
+    /// The displays seen by the last apply/reassert; a change means a monitor
+    /// was plugged in, unplugged or swapped.
+    known_displays: Vec<DisplayId>,
+    /// Until this moment failed displays skip `FAILED_RETRY_COOLDOWN`.
+    settle_until: Option<std::time::Instant>,
+    /// `(total, updated, strength bits)` the UI last heard about, so a status
+    /// event is only sent when `reassert` changes it.
+    reported: Option<(usize, usize, u64)>,
+    /// A status change found by `reassert`, waiting to be sent to the UI.
+    pending_status: Option<GammaStatusEvent>,
 }
 
 impl Inner {
-    fn set_installed(&mut self, id: &DisplayId, ramp: GammaRamp) {
-        match self.installed.iter_mut().find(|(d, _)| d == id) {
-            Some(slot) => slot.1 = ramp,
-            None => self.installed.push((id.clone(), ramp)),
+    fn set_installed(&mut self, id: &DisplayId, ramp: GammaRamp, strength: f64) {
+        match self.installed.iter_mut().find(|(d, _, _)| d == id) {
+            Some(slot) => {
+                slot.1 = ramp;
+                slot.2 = strength;
+            }
+            None => self.installed.push((id.clone(), ramp, strength)),
+        }
+    }
+
+    fn mark_failed(&mut self, id: &DisplayId, at: std::time::Instant) {
+        self.installed.retain(|(d, _, _)| d != id);
+        match self.failed.iter_mut().find(|(d, _)| d == id) {
+            Some(slot) => slot.1 = at,
+            None => self.failed.push((id.clone(), at)),
         }
     }
 }
@@ -444,6 +495,11 @@ impl<B: DisplayBackend> GammaController<B> {
                 dirty: false,
                 active_request: None,
                 installed: Vec::new(),
+                failed: Vec::new(),
+                known_displays: Vec::new(),
+                settle_until: None,
+                reported: None,
+                pending_status: None,
             }),
             keep_on_exit: AtomicBool::new(false),
         };
@@ -451,6 +507,7 @@ impl<B: DisplayBackend> GammaController<B> {
             let mut inner = ctl.lock();
             for d in ctl.backend.displays() {
                 ctl.baseline_for(&mut inner, &d.id);
+                inner.known_displays.push(d.id);
             }
         }
         ctl
@@ -508,7 +565,7 @@ impl<B: DisplayBackend> GammaController<B> {
     /// Applies white-point multipliers `(r, g, b)` at `brightness_pct`.
     pub fn apply(&self, seq: u64, rgb: (f64, f64, f64), brightness_pct: f64) -> GammaApplyResult {
         let pct = if brightness_pct.is_finite() { brightness_pct } else { 100.0 };
-    let dim = pct.clamp(20.0, 100.0) / 100.0;
+        let dim = pct.clamp(20.0, 100.0) / 100.0;
         let req = [
             (rgb.0 * dim).clamp(0.0, 1.0),
             (rgb.1 * dim).clamp(0.0, 1.0),
@@ -521,22 +578,35 @@ impl<B: DisplayBackend> GammaController<B> {
         }
 
         let displays = self.backend.displays();
+        let now = std::time::Instant::now();
         inner.active_request = Some(req);
-        let mut updated = 0usize;
-        let mut applied_strength: Option<f64> = None;
-        let mut any_failed = false;
+        inner.failed.clear();
+        inner.known_displays = displays.iter().map(|d| d.id.clone()).collect();
         for d in &displays {
             match self.write_display(&mut inner, &d.id, req) {
-                Some(s) if s > 0.0 => {
-                    updated += 1;
-                    applied_strength = Some(applied_strength.map_or(s, |prev| prev.min(s)));
-                }
-                _ => any_failed = true,
+                Some(s) if s > 0.0 => {}
+                _ => inner.mark_failed(&d.id, now),
             }
         }
-        let mult_strength = applied_strength.unwrap_or(0.0);
-        let strength = if updated == 0 || any_failed { 0.0 } else { mult_strength };
+        let result = Self::summarize(&inner, &displays, req);
+        // The caller gets this result directly; no status event is needed for it.
+        inner.reported = Some(Self::status_key(&result));
+        inner.pending_status = None;
+        result
+    }
 
+    /// Describes what is installed on `displays` right now for request `req`.
+    fn summarize(inner: &Inner, displays: &[DisplayInfo], req: [f64; 3]) -> GammaApplyResult {
+        let mut updated = 0usize;
+        let mut min_strength: Option<f64> = None;
+        for d in displays {
+            if let Some((_, _, s)) = inner.installed.iter().find(|(id, _, _)| *id == d.id) {
+                updated += 1;
+                min_strength = Some(min_strength.map_or(*s, |prev| prev.min(*s)));
+            }
+        }
+        let mult_strength = min_strength.unwrap_or(0.0);
+        let strength = if updated == 0 || updated < displays.len() { 0.0 } else { mult_strength };
         let eff = |m: f64| if mult_strength >= 1.0 { m } else { 1.0 + (m - 1.0) * mult_strength };
         GammaApplyResult {
             applied: updated > 0,
@@ -549,6 +619,22 @@ impl<B: DisplayBackend> GammaController<B> {
         }
     }
 
+    fn status_key(r: &GammaApplyResult) -> (usize, usize, u64) {
+        (r.displays_total, r.displays_updated, r.strength.to_bits())
+    }
+
+    /// Call after a resume from sleep: failed displays are retried on every
+    /// reassert tick for `SETTLE_WINDOW` instead of waiting out the cooldown.
+    pub fn note_resume(&self, now: std::time::Instant) {
+        self.lock().settle_until = Some(now + SETTLE_WINDOW);
+    }
+
+    /// Returns (once) the status `reassert` produced if it differs from what
+    /// the UI last heard about, e.g. a failed display that has recovered.
+    pub fn take_status_change(&self) -> Option<GammaStatusEvent> {
+        self.lock().pending_status.take()
+    }
+
     /// Writes `req` over one display's baseline, records what the driver
     /// accepted, and returns the installed strength.
     fn write_display(&self, inner: &mut Inner, id: &DisplayId, req: [f64; 3]) -> Option<f64> {
@@ -557,7 +643,7 @@ impl<B: DisplayBackend> GammaController<B> {
         let strength = write_with_limit(&self.backend, id, &base, &target)?;
         inner.dirty = true;
         let installed = if strength >= 1.0 { target } else { GammaRamp::blend(&base, &target, strength) };
-        inner.set_installed(id, installed);
+        inner.set_installed(id, installed, strength);
         Some(strength)
     }
 
@@ -568,14 +654,35 @@ impl<B: DisplayBackend> GammaController<B> {
     /// re-runs the visible limit search for a known display. Returns how many
     /// displays were written.
     pub fn reassert(&self) -> usize {
+        self.reassert_at(std::time::Instant::now())
+    }
+
+    pub fn reassert_at(&self, now: std::time::Instant) -> usize {
         let mut inner = self.lock();
         let Some(req) = inner.active_request else { return 0 };
         if inner.closing {
             return 0;
         }
+        let displays = self.backend.displays();
+        if displays.iter().map(|d| &d.id).ne(inner.known_displays.iter()) {
+            // A monitor was plugged in, unplugged or swapped: retry failures now.
+            inner.known_displays = displays.iter().map(|d| d.id.clone()).collect();
+            inner.settle_until = Some(now + SETTLE_WINDOW);
+        }
+        let cooldown = match inner.settle_until {
+            Some(until) if now < until => std::time::Duration::ZERO,
+            _ => FAILED_RETRY_COOLDOWN,
+        };
         let mut written = 0;
-        for d in self.backend.displays() {
-            let known = inner.installed.iter().find(|(id, _)| *id == d.id).map(|(_, r)| *r);
+        for d in &displays {
+            if inner
+                .failed
+                .iter()
+                .any(|(id, at)| *id == d.id && now.saturating_duration_since(*at) < cooldown)
+            {
+                continue;
+            }
+            let known = inner.installed.iter().find(|(id, _, _)| *id == d.id).map(|(_, r, _)| *r);
             match known {
                 Some(expected) => {
                     let drifted = match self.backend.get_ramp(&d.id) {
@@ -590,12 +697,20 @@ impl<B: DisplayBackend> GammaController<B> {
                         written += 1;
                     }
                 }
-                None => {
-                    if self.write_display(&mut inner, &d.id, req).is_some() {
+                None => match self.write_display(&mut inner, &d.id, req) {
+                    Some(s) if s > 0.0 => {
+                        inner.failed.retain(|(id, _)| *id != d.id);
                         written += 1;
                     }
-                }
+                    _ => inner.mark_failed(&d.id, now),
+                },
             }
+        }
+        let status = Self::summarize(&inner, &displays, req);
+        let key = Self::status_key(&status);
+        if inner.reported != Some(key) {
+            inner.reported = Some(key);
+            inner.pending_status = Some(GammaStatusEvent { seq: inner.last_seq, result: status });
         }
         written
     }
@@ -630,6 +745,10 @@ impl<B: DisplayBackend> GammaController<B> {
         inner.dirty = false;
         inner.active_request = None;
         inner.installed.clear();
+        inner.failed.clear();
+        inner.settle_until = None;
+        inner.reported = None;
+        inner.pending_status = None;
         (displays.len(), updated)
     }
 
@@ -765,11 +884,26 @@ fn main() {
             let _ = CONTROLLER.set(ctl.clone());
             {
                 let ctl = ctl.clone();
+                let handle = app.handle().clone();
                 std::thread::Builder::new()
                     .name("gamma-reassert".into())
-                    .spawn(move || loop {
-                        std::thread::sleep(REASSERT_INTERVAL);
-                        ctl.reassert();
+                    .spawn(move || {
+                        let mut last_tick = std::time::SystemTime::now();
+                        loop {
+                            std::thread::sleep(REASSERT_INTERVAL);
+                            // Wall-clock time keeps running while the PC sleeps,
+                            // so a long gap between ticks means we just resumed.
+                            let tick = std::time::SystemTime::now();
+                            let gap = tick.duration_since(last_tick).unwrap_or_default();
+                            last_tick = tick;
+                            if gap > REASSERT_INTERVAL * RESUME_GAP_FACTOR {
+                                ctl.note_resume(std::time::Instant::now());
+                            }
+                            ctl.reassert();
+                            if let Some(status) = ctl.take_status_change() {
+                                let _ = handle.emit("gamma-status", status);
+                            }
+                        }
                     })?;
             }
             app.resources_table().add(ExitGuard(ctl.clone()));
@@ -1030,5 +1164,240 @@ mod tests {
         assert_eq!(res.displays_updated, 1);
         assert_eq!(res.strength, 0.0);
         assert_eq!(res.multipliers, [1.0, 0.6, 0.4]);
+    }
+
+    #[test]
+    fn reassert_backs_off_failed_displays_and_recovers_after_cooldown() {
+        struct FlakyBackend {
+            allow_d1: AtomicBool,
+            allow_d2: AtomicBool,
+            failed_attempts: StdMutex<usize>,
+        }
+        impl FlakyBackend {
+            fn dev(n: u16) -> DisplayId {
+                let mut name = [0u16; 32];
+                name[0] = n;
+                DisplayId::Device(name)
+            }
+        }
+        impl DisplayBackend for FlakyBackend {
+            fn displays(&self) -> Vec<DisplayInfo> {
+                vec![
+                    DisplayInfo { id: Self::dev(1), label: "D1".into() },
+                    DisplayInfo { id: Self::dev(2), label: "D2".into() },
+                ]
+            }
+            fn get_ramp(&self, _id: &DisplayId) -> Option<GammaRamp> {
+                Some(GammaRamp::identity())
+            }
+            fn set_ramp(&self, id: &DisplayId, _ramp: &GammaRamp) -> bool {
+                let ok = if *id == Self::dev(1) {
+                    self.allow_d1.load(Ordering::SeqCst)
+                } else {
+                    self.allow_d2.load(Ordering::SeqCst)
+                };
+                if !ok {
+                    *self.failed_attempts.lock().unwrap() += 1;
+                }
+                ok
+            }
+        }
+
+        // Case 1: All displays fail transiently (e.g. UAC prompt), then recover.
+        let all_fail = GammaController::new(FlakyBackend {
+            allow_d1: AtomicBool::new(false),
+            allow_d2: AtomicBool::new(false),
+            failed_attempts: StdMutex::new(0),
+        });
+        let res = all_fail.apply(1, kelvin_to_rgb(2300), 100.0);
+        assert!(!res.applied);
+        let t0 = std::time::Instant::now();
+        let after_apply = *all_fail.backend.failed_attempts.lock().unwrap();
+        // Within cooldown: skipped, no 5s hammering.
+        assert_eq!(all_fail.reassert_at(t0 + std::time::Duration::from_secs(5)), 0);
+        assert_eq!(*all_fail.backend.failed_attempts.lock().unwrap(), after_apply);
+        // After cooldown with displays accepting ramps again: both recover.
+        all_fail.backend.allow_d1.store(true, Ordering::SeqCst);
+        all_fail.backend.allow_d2.store(true, Ordering::SeqCst);
+        assert_eq!(all_fail.reassert_at(t0 + FAILED_RETRY_COOLDOWN + std::time::Duration::from_secs(1)), 2);
+
+        // Case 2: Partial failure (D1 works, D2 fails transiently).
+        let partial = GammaController::new(FlakyBackend {
+            allow_d1: AtomicBool::new(true),
+            allow_d2: AtomicBool::new(false),
+            failed_attempts: StdMutex::new(0),
+        });
+        let res = partial.apply(1, kelvin_to_rgb(2300), 100.0);
+        assert!(res.applied && res.displays_updated == 1);
+        let t1 = std::time::Instant::now();
+        let d2_attempts = *partial.backend.failed_attempts.lock().unwrap();
+        // Within cooldown: D1 is reasserted, D2 is skipped.
+        assert_eq!(partial.reassert_at(t1 + std::time::Duration::from_secs(5)), 1);
+        assert_eq!(*partial.backend.failed_attempts.lock().unwrap(), d2_attempts, "D2 must not be retried within cooldown");
+        // After cooldown: D2 recovers when it starts accepting ramps again.
+        partial.backend.allow_d2.store(true, Ordering::SeqCst);
+        assert_eq!(partial.reassert_at(t1 + FAILED_RETRY_COOLDOWN + std::time::Duration::from_secs(1)), 2);
+    }
+
+    /// Up to three displays; each can be told to reject ramps, and D3 can be
+    /// plugged in or out.
+    struct SwitchBackend {
+        allow: [AtomicBool; 3],
+        d3_connected: AtomicBool,
+        attempts: [StdMutex<usize>; 3],
+    }
+
+    impl SwitchBackend {
+        fn new(allow: [bool; 3]) -> Self {
+            SwitchBackend {
+                allow: allow.map(AtomicBool::new),
+                d3_connected: AtomicBool::new(false),
+                attempts: [StdMutex::new(0), StdMutex::new(0), StdMutex::new(0)],
+            }
+        }
+        fn dev(n: u16) -> DisplayId {
+            let mut name = [0u16; 32];
+            name[0] = n;
+            DisplayId::Device(name)
+        }
+        fn index(id: &DisplayId) -> usize {
+            (1..=3).find(|n| *id == Self::dev(*n as u16)).unwrap() - 1
+        }
+        fn attempts(&self, n: usize) -> usize {
+            *self.attempts[n - 1].lock().unwrap()
+        }
+    }
+
+    impl DisplayBackend for SwitchBackend {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            let count = if self.d3_connected.load(Ordering::SeqCst) { 3 } else { 2 };
+            (1..=count).map(|n| DisplayInfo { id: Self::dev(n), label: format!("D{n}") }).collect()
+        }
+        fn get_ramp(&self, _id: &DisplayId) -> Option<GammaRamp> {
+            Some(GammaRamp::identity())
+        }
+        fn set_ramp(&self, id: &DisplayId, _ramp: &GammaRamp) -> bool {
+            let i = Self::index(id);
+            *self.attempts[i].lock().unwrap() += 1;
+            self.allow[i].load(Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn recovered_display_produces_one_status_change_for_the_page() {
+        let ctl = GammaController::new(SwitchBackend::new([true, false, true]));
+        let res = ctl.apply(7, kelvin_to_rgb(2300), 100.0);
+        assert_eq!((res.displays_total, res.displays_updated, res.strength), (2, 1, 0.0));
+        assert_eq!(ctl.take_status_change(), None, "apply's own result needs no event");
+
+        let t0 = std::time::Instant::now();
+        ctl.reassert_at(t0 + std::time::Duration::from_secs(5));
+        assert_eq!(ctl.take_status_change(), None, "nothing changed, nothing to send");
+
+        ctl.backend.allow[1].store(true, Ordering::SeqCst);
+        ctl.reassert_at(t0 + FAILED_RETRY_COOLDOWN + std::time::Duration::from_secs(1));
+        let ev = ctl.take_status_change().expect("recovery is reported");
+        assert_eq!(ev.seq, 7);
+        assert!(ev.result.applied && !ev.result.stale);
+        assert_eq!((ev.result.displays_total, ev.result.displays_updated), (2, 2));
+        assert_eq!(ev.result.strength, 1.0);
+        assert_eq!(ev.result.multipliers, ev.result.requested);
+        assert_eq!(ctl.take_status_change(), None, "taken only once");
+
+        ctl.reassert_at(t0 + FAILED_RETRY_COOLDOWN + std::time::Duration::from_secs(6));
+        assert_eq!(ctl.take_status_change(), None, "no event every tick once settled");
+
+        ctl.restore(8);
+        ctl.reassert_at(t0 + FAILED_RETRY_COOLDOWN + std::time::Duration::from_secs(11));
+        assert_eq!(ctl.take_status_change(), None, "no events while warmth is off");
+    }
+
+    #[test]
+    fn display_set_change_retries_failed_displays_without_waiting_for_cooldown() {
+        let ctl = GammaController::new(SwitchBackend::new([true, false, true]));
+        ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+        let t0 = std::time::Instant::now();
+        let d2_before = ctl.backend.attempts(2);
+
+        ctl.backend.allow[1].store(true, Ordering::SeqCst);
+        ctl.reassert_at(t0 + std::time::Duration::from_secs(5));
+        assert_eq!(ctl.backend.attempts(2), d2_before, "same displays: cooldown applies");
+
+        // A monitor is plugged in: D2 is retried at once and D3 is warmed.
+        ctl.backend.d3_connected.store(true, Ordering::SeqCst);
+        ctl.reassert_at(t0 + std::time::Duration::from_secs(10));
+        assert!(ctl.backend.attempts(2) > d2_before);
+        let ev = ctl.take_status_change().expect("new display count is reported");
+        assert_eq!((ev.result.displays_total, ev.result.displays_updated), (3, 3));
+        assert_eq!(ev.result.strength, 1.0);
+    }
+
+    #[test]
+    fn resume_from_sleep_retries_failed_displays_without_waiting_for_cooldown() {
+        let ctl = GammaController::new(SwitchBackend::new([true, false, true]));
+        ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+        let t0 = std::time::Instant::now();
+        ctl.note_resume(t0);
+        // Still failing just after wake: retried on each tick, not once a minute.
+        let before = ctl.backend.attempts(2);
+        ctl.reassert_at(t0 + std::time::Duration::from_secs(5));
+        assert!(ctl.backend.attempts(2) > before);
+        ctl.backend.allow[1].store(true, Ordering::SeqCst);
+        ctl.reassert_at(t0 + std::time::Duration::from_secs(10));
+        let ev = ctl.take_status_change().expect("recovery is reported");
+        assert_eq!(ev.result.displays_updated, 2);
+    }
+
+    #[test]
+    fn settle_window_ends_and_the_normal_cooldown_returns() {
+        let ctl = GammaController::new(SwitchBackend::new([true, false, true]));
+        let now = std::time::Instant::now();
+        // A resume long ago (skip on the rare clock that can't go back that far).
+        let Some(old) = now.checked_sub(SETTLE_WINDOW * 2) else { return };
+        ctl.note_resume(old);
+        ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+        let before = ctl.backend.attempts(2);
+        ctl.reassert_at(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert_eq!(ctl.backend.attempts(2), before);
+    }
+
+    // The same numbers are asserted against the JavaScript copy of this math in
+    // tests/color-schedule.test.mjs ("kelvin math matches the Rust side"). If
+    // you change either side, both tests must change together.
+    const PARITY_KELVIN: [(u32, f64, f64); 11] = [
+        (1000, 0.267287, 0.000000),
+        (1200, 0.338657, 0.000000),
+        (1900, 0.518540, 0.000000),
+        (2000, 0.538618, 0.055607),
+        (2300, 0.593328, 0.200951),
+        (2700, 0.656093, 0.349563),
+        (3400, 0.746331, 0.540597),
+        (4200, 0.829048, 0.699967),
+        (5000, 0.897298, 0.823584),
+        (6000, 0.968667, 0.947200),
+        (6400, 0.993931, 0.989835),
+    ];
+
+    #[test]
+    fn kelvin_math_matches_the_javascript_side() {
+        for (k, g, b) in PARITY_KELVIN {
+            let (r2, g2, b2) = kelvin_to_rgb(k);
+            assert_eq!(r2, 1.0, "{k}K red");
+            assert!((g2 - g).abs() < 5e-7, "{k}K green {g2} vs {g}");
+            assert!((b2 - b).abs() < 5e-7, "{k}K blue {b2} vs {b}");
+        }
+        // Full LUT entries (index 64, 128, 255) for kelvin/brightness/effect.
+        let cases: [(u32, f64, &str, [[u16; 3]; 3]); 3] = [
+            (2300, 80.0, "normal", [[13158, 7807, 2644], [26317, 15614, 5288], [52428, 31107, 10535]]),
+            (3400, 100.0, "movie", [[16448, 13636, 11513], [32896, 27272, 23026], [65535, 54332, 45872]]),
+            (2700, 50.0, "normal", [[8224, 5396, 2875], [16448, 10791, 5750], [32768, 21499, 11454]]),
+        ];
+        for (k, pct, effect, want) in cases {
+            let (r, g, b) = effect_multipliers(k, effect);
+            let ramp = build_gamma_ramp(r, g, b, pct);
+            for (j, i) in [64usize, 128, 255].into_iter().enumerate() {
+                assert_eq!([ramp.red[i], ramp.green[i], ramp.blue[i]], want[j], "{k}K {pct}% {effect} [{i}]");
+            }
+        }
     }
 }

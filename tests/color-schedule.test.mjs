@@ -362,6 +362,147 @@ test('stopping the 24h preview clears its timer so the curve blur exit works aga
   assert.equal(vmGet(ctx, 'previewTimer'), 0);
 });
 
+test('stepKelvin uses unpaused slot kelvin, clamps day toast to 1900K, and exits Movie/Darkroom', () => {
+  const ctx = loadEngine({
+    storage: {
+      'nightlight.mode': '"solar"',
+      'nightlight.dayK': '1900',
+      'nightlight.sunsetK': '3400',
+      'nightlight.nightK': '2300',
+      'nightlight.enabled': 'false',
+      'nightlight.effect': '"darkroom"',
+    },
+  });
+  const slot = ctx.evaluateCurrentOutput().activeSlot;
+  const before = slot === 'day' ? 1900 : slot === 'sunset' ? 3400 : 2300;
+  ctx.stepKelvin(-1);
+  const expected = slot === 'day' ? 1900 : before - 200;
+  assert.equal(ctx._elements.get('toast').textContent, `${expected}K`);
+  assert.equal(ctx._storage.get('nightlight.effect'), '"normal"');
+  assert.equal(ctx._storage.get('nightlight.enabled'), 'true');
+});
+
+test('timed pauses enable schedule for automatic resume and pauseUntilSunrise toggles off', () => {
+  const ctx = loadEngine({ storage: { 'nightlight.enabled': 'false' } });
+  ctx.pauseForOneHour();
+  assert.equal(ctx._storage.get('nightlight.enabled'), 'true');
+  assert.equal(ctx._storage.get('nightlight.pauseMode'), '"1h"');
+
+  ctx.togglePower(false);
+  ctx.pauseUntilSunrise();
+  assert.equal(ctx._storage.get('nightlight.enabled'), 'true');
+  assert.equal(ctx._storage.get('nightlight.pauseMode'), '"sunrise"');
+
+  // Calling pauseUntilSunrise again toggles it off
+  ctx.pauseUntilSunrise();
+  assert.equal(ctx._storage.get('nightlight.pauseUntil'), '0');
+  assert.equal(ctx._storage.get('nightlight.pauseMode'), 'null');
+});
+
+test('manual mode Daytime slider edits manualK (down to 1200K) without mutating dayK', () => {
+  const ctx = loadEngine({
+    storage: {
+      'nightlight.mode': '"manual"',
+      'nightlight.dayK': '6500',
+      'nightlight.manualK': '1500',
+    },
+  });
+  ctx.bindEvents();
+  ctx.syncControlsFromState();
+  const sDay = ctx._elements.get('slider-day');
+  assert.equal(sDay.min, '1200');
+  assert.equal(sDay.value, '1500');
+
+  ctx._listeners.get('slider-day:input')[0]({ target: { value: '1200' } });
+  assert.equal(ctx._storage.get('nightlight.manualK'), '1200');
+  assert.equal(ctx._storage.get('nightlight.dayK'), '6500');
+  assert.equal(vmGet(ctx, 'state.dayK'), 6500);
+});
+
+test('24h preview in Darkroom mode previews solar spectrum rather than locking to red', () => {
+  const ctx = loadEngine({ storage: { 'nightlight.effect': '"darkroom"' } });
+  ctx.start24hPreview();
+  vm.runInContext('state.previewMinutes = 720; refreshOutput();', ctx);
+  assert.doesNotMatch(ctx._elements.get('hero-kelvin').innerHTML, /Darkroom/);
+  assert.notEqual(ctx._elements.get('channel-rgb').textContent, 'R 1.000 · G 0.000 · B 0.000');
+  ctx.stop24hPreview();
+});
+
+test('switching to Manual mode rounds mid-fade kelvin to nearest 50K step', () => {
+  const ctx = loadEngine({ storage: { 'nightlight.mode': '"solar"' } });
+  ctx.bindEvents();
+  // Simulate a fractional mid-fade kelvin returned by evaluateCurrentOutput
+  vm.runInContext('const origEval = evaluateCurrentOutput; evaluateCurrentOutput = () => ({ ...origEval(), kelvin: 4123.7 });', ctx);
+  ctx._listeners.get('mode-manual:click')[0]();
+  assert.equal(ctx._storage.get('nightlight.manualK'), '4100');
+  assert.equal(ctx._elements.get('slider-day').value, '4100');
+});
+
 function vmGet(ctx, name) {
   return vm.runInContext(name, ctx);
 }
+
+// Same numbers as PARITY_KELVIN and the LUT cases in src-tauri/src/main.rs
+// (`kelvin_math_matches_the_javascript_side`). Change both together.
+test('kelvin math matches the Rust side (kelvinToRgb and buildGammaRamp)', () => {
+  const ctx = loadEngine();
+  const parity = [
+    [1000, 0.267287, 0.000000],
+    [1200, 0.338657, 0.000000],
+    [1900, 0.518540, 0.000000],
+    [2000, 0.538618, 0.055607],
+    [2300, 0.593328, 0.200951],
+    [2700, 0.656093, 0.349563],
+    [3400, 0.746331, 0.540597],
+    [4200, 0.829048, 0.699967],
+    [5000, 0.897298, 0.823584],
+    [6000, 0.968667, 0.947200],
+    [6400, 0.993931, 0.989835],
+  ];
+  for (const [k, g, b] of parity) {
+    const rgb = ctx.kelvinToRgb(k);
+    assert.equal(rgb.r, 1, `${k}K red`);
+    assert.ok(Math.abs(rgb.g - g) < 5e-7, `${k}K green ${rgb.g} vs ${g}`);
+    assert.ok(Math.abs(rgb.b - b) < 5e-7, `${k}K blue ${rgb.b} vs ${b}`);
+  }
+  const cases = [
+    [2300, 80, 'normal', [[13158, 7807, 2644], [26317, 15614, 5288], [52428, 31107, 10535]]],
+    [3400, 100, 'movie', [[16448, 13636, 11513], [32896, 27272, 23026], [65535, 54332, 45872]]],
+    [2700, 50, 'normal', [[8224, 5396, 2875], [16448, 10791, 5750], [32768, 21499, 11454]]],
+  ];
+  for (const [k, pct, effect, want] of cases) {
+    const ramp = ctx.buildGammaRamp(k, pct, effect);
+    [64, 128, 255].forEach((i, j) => {
+      assert.deepEqual([ramp.r[i], ramp.g[i], ramp.b[i]], want[j], `${k}K ${pct}% ${effect} [${i}]`);
+    });
+  }
+});
+
+test('gamma-status from the native reassert loop clears "Partial" and is ignored when stale', async () => {
+  const partial = { applied: true, stale: false, displaysTotal: 2, displaysUpdated: 1, strength: 0, multipliers: [1, 0.59, 0.2], requested: [1, 0.59, 0.2] };
+  const ctx = loadEngine({ window: { __TAURI_INTERNALS__: {} }, invoke: async () => partial });
+  await ctx.pushGammaToHardware(2300, 100, 'normal', false);
+  assert.match(ctx.formatDriverStatus(), /Partial 1\/2/);
+  const seq = vm.runInContext('hardwareSeq', ctx);
+
+  const full = { ...partial, displaysUpdated: 2, strength: 1 };
+  ctx.handleGammaStatus({ seq: seq - 1, result: full });
+  assert.match(ctx.formatDriverStatus(), /Partial 1\/2/, 'an event older than the last apply is dropped');
+
+  ctx.handleGammaStatus({ seq, result: full });
+  assert.equal(ctx.formatDriverStatus(), 'Win32 GDI SetDeviceGammaRamp (Hardware LUT)');
+});
+
+test('gamma-status marks an apply that reached no display as applied once a display recovers', async () => {
+  const none = { applied: false, stale: false, displaysTotal: 1, displaysUpdated: 0, strength: 0, multipliers: [1, 1, 1], requested: [1, 0.59, 0.2] };
+  let calls = 0;
+  const ctx = loadEngine({ window: { __TAURI_INTERNALS__: {} }, invoke: async () => { calls++; return none; } });
+  await ctx.pushGammaToHardware(2300, 100, 'normal', false);
+  assert.match(ctx.formatDriverStatus(), /Software Tint Fallback/);
+  const seq = vm.runInContext('hardwareSeq', ctx);
+  ctx.handleGammaStatus({ seq, result: { ...none, applied: true, displaysUpdated: 1, strength: 1, multipliers: [1, 0.59, 0.2] } });
+  assert.equal(ctx.formatDriverStatus(), 'Win32 GDI SetDeviceGammaRamp (Hardware LUT)');
+  const before = calls;
+  await ctx.pushGammaToHardware(2300, 100, 'normal', false);
+  assert.equal(calls, before, 'same colour is not re-sent once the native side reports it applied');
+});

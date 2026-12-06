@@ -78,6 +78,8 @@ test('build structure: both output shapes apply theme first and packaged JS stay
     assert.doesNotMatch(html, /__(?:STARTUP|CSS|JS)__/);
   }
   assert.doesNotMatch(standalone, /<script[^>]+src=/, 'no external script required by standalone');
+  assert.match(standalone, /http-equiv="Content-Security-Policy"[^>]+default-src 'none'/, 'standalone build injects a zero-network CSP');
+  assert.doesNotMatch(packaged, /http-equiv="Content-Security-Policy"/, 'packaged build relies on Tauri CSP');
   const app = readFileSync(new URL('src/main.js', project), 'utf8');
   assert.match(app, /import '\.\/startup\.js';/, 'fallback shares the exact bootstrap implementation');
   const config = JSON.parse(readFileSync(new URL('src-tauri/tauri.conf.json', project), 'utf8'));

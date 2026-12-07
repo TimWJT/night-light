@@ -8,6 +8,12 @@ Source and releases: <https://github.com/TimWJT/night-light>
 
 The UI is plain HTML, CSS and JS (solar calculator, Planckian locus solver, 24-hour interactive timeline). The build also produces `Night Light.html`, a single self-contained file with everything inlined that runs in any browser as a window-only preview; only the Windows desktop app changes the display. Display calculation and scheduling run 100% offline with zero telemetry; your location and schedule never leave the machine. In the desktop app, an optional startup/manual update check queries GitHub Releases (and can be disabled in Settings).
 
+## Download
+
+### [⬇️ Download Night Light for Windows](https://github.com/TimWJT/night-light/releases/latest)
+
+**Recommended for most people.** On that page, click **Download Night Light for Windows** at the top, then open the file it downloads.
+
 ## Run from source
 
 ```bash

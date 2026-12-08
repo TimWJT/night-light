@@ -398,6 +398,61 @@ pub fn write_with_limit<B: DisplayBackend>(
     installed
 }
 
+/// Steps tried below the previous strength when a new target is rejected there.
+const LIMIT_STEP_DOWN: u32 = 32;
+/// Bisection steps used to refine the strength found from a hint.
+const LIMIT_REFINE_STEPS: u32 = 4;
+
+/// Like `write_with_limit`, but starts from `hint`, the strength this display
+/// accepted for the previous request. During a fade the next target is only a
+/// little warmer, so the limit barely moves. The plain search starts at half
+/// strength, which visibly flashes the screen less warm on every tick; this
+/// version only ever installs ramps in rising order from near the hint, so the
+/// screen never jumps back toward neutral before settling.
+pub fn write_with_limit_from<B: DisplayBackend>(
+    backend: &B,
+    id: &DisplayId,
+    base: &GammaRamp,
+    target: &GammaRamp,
+    hint: Option<f64>,
+) -> Option<f64> {
+    let Some(h) = hint.filter(|h| h.is_finite() && *h > 0.0) else {
+        return write_with_limit(backend, id, base, target);
+    };
+    if backend.set_ramp(id, target) {
+        return Some(1.0);
+    }
+    let h = h.min(1.0);
+    // Bisect upward between an accepted `lo` and a rejected `hi`. Every write
+    // that succeeds is stronger than the one before, so the screen only warms.
+    let refine = |mut lo: f64, mut hi: f64| {
+        for _ in 0..LIMIT_REFINE_STEPS {
+            let mid = (lo + hi) / 2.0;
+            if backend.set_ramp(id, &GammaRamp::blend(base, target, mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    if h < 1.0 && backend.set_ramp(id, &GammaRamp::blend(base, target, h)) {
+        return Some(refine(h, 1.0));
+    }
+    // Rejected at the old strength: walk down until one is accepted. Rejected
+    // writes leave the screen as it is, so the first success is the only change.
+    let mut rejected = h;
+    for k in 1..LIMIT_STEP_DOWN {
+        let s = h * (1.0 - k as f64 / LIMIT_STEP_DOWN as f64);
+        if backend.set_ramp(id, &GammaRamp::blend(base, target, s)) {
+            return Some(refine(s, rejected));
+        }
+        rejected = s;
+    }
+    // Nothing near the hint fits (e.g. the display changed): full search.
+    write_with_limit(backend, id, base, target)
+}
+
 // ---------------------------------------------------------------------------
 // Controller
 // ---------------------------------------------------------------------------
@@ -451,6 +506,9 @@ struct Inner {
     known_displays: Vec<DisplayId>,
     /// Until this moment failed displays skip `FAILED_RETRY_COOLDOWN`.
     settle_until: Option<std::time::Instant>,
+    /// The strength each display last accepted, kept across requests (and
+    /// pauses) so the next limit search starts near it.
+    limit_hints: Vec<(DisplayId, f64)>,
     /// `(total, updated, strength bits)` the UI last heard about, so a status
     /// event is only sent when `reassert` changes it.
     reported: Option<(usize, usize, u64)>,
@@ -498,6 +556,7 @@ impl<B: DisplayBackend> GammaController<B> {
                 failed: Vec::new(),
                 known_displays: Vec::new(),
                 settle_until: None,
+                limit_hints: Vec::new(),
                 reported: None,
                 pending_status: None,
             }),
@@ -640,8 +699,15 @@ impl<B: DisplayBackend> GammaController<B> {
     fn write_display(&self, inner: &mut Inner, id: &DisplayId, req: [f64; 3]) -> Option<f64> {
         let base = self.baseline_for(inner, id);
         let target = GammaRamp::scaled(&base, req[0], req[1], req[2]);
-        let strength = write_with_limit(&self.backend, id, &base, &target)?;
+        let hint = inner.limit_hints.iter().find(|(d, _)| d == id).map(|(_, s)| *s);
+        let strength = write_with_limit_from(&self.backend, id, &base, &target, hint)?;
         inner.dirty = true;
+        if strength > 0.0 {
+            match inner.limit_hints.iter_mut().find(|(d, _)| d == id) {
+                Some(slot) => slot.1 = strength,
+                None => inner.limit_hints.push((id.clone(), strength)),
+            }
+        }
         let installed = if strength >= 1.0 { target } else { GammaRamp::blend(&base, &target, strength) };
         inner.set_installed(id, installed, strength);
         Some(strength)
@@ -794,6 +860,25 @@ impl<B: DisplayBackend> GammaController<B> {
 type Controller = GammaController<PlatformBackend>;
 static CONTROLLER: OnceLock<Arc<Controller>> = OnceLock::new();
 
+/// Closing the window hides it to the tray (the schedule keeps running)
+/// instead of quitting. The page syncs the saved setting at startup.
+static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
+
+/// Passed by the "Start with Windows" entry, so a sign-in start stays in the tray.
+const AUTOSTART_ARG: &str = "--minimized";
+
+/// How often the page is told to re-evaluate the schedule. Sent from Rust
+/// because a hidden webview throttles its own timers.
+const SCHEDULE_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
 /// Lives in the app's resource table. The updater (before it runs the
 /// installer and calls `std::process::exit`) and `relaunch` both call
 /// `AppHandle::cleanup_before_exit`, which clears that table without emitting
@@ -853,29 +938,111 @@ fn set_keep_gamma_on_exit(keep: bool, ctl: State<'_, Arc<Controller>>) -> bool {
     keep
 }
 
+#[tauri::command]
+fn set_close_to_tray(on: bool) -> bool {
+    CLOSE_TO_TRAY.store(on, Ordering::SeqCst);
+    on
+}
+
+#[tauri::command]
+fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(on: bool, app: tauri::AppHandle) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt;
+    let launcher = app.autolaunch();
+    let res = if on { launcher.enable() } else { launcher.disable() };
+    res.map_err(|e| e.to_string())?;
+    launcher.is_enabled().map_err(|e| e.to_string())
+}
+
 fn main() {
+    let start_hidden = std::env::args().any(|a| a == AUTOSTART_ARG);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            // Visibility is not restored: a sign-in start stays hidden in the
+            // tray, and a normal start always shows the window.
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all()
+                        - tauri_plugin_window_state::StateFlags::VISIBLE,
+                )
+                .build(),
+        )
         .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![AUTOSTART_ARG]),
+        ))
         .on_window_event(|window, event| {
-            // Restore while the window is still on screen, so the user never
-            // sees the desktop flash warm after Night Light disappears.
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if CLOSE_TO_TRAY.load(Ordering::SeqCst) {
+                    // Keep running in the tray so the schedule carries on.
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
+                // Restore while the window is still on screen, so the user never
+                // sees the desktop flash warm after Night Light disappears.
                 if let Some(ctl) = window.try_state::<Arc<Controller>>() {
                     ctl.shutdown();
                 }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(desktop)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
+
+            {
+                use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+                let open = MenuItem::with_id(app, "open", "Open Night Light", true, None::<&str>)?;
+                let sep = PredefinedMenuItem::separator(app)?;
+                let quit = MenuItem::with_id(app, "quit", "Quit Night Light", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&open, &sep, &quit])?;
+                let mut tray = TrayIconBuilder::with_id("main")
+                    .tooltip("Night Light")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id.as_ref() {
+                        "open" => show_main_window(app),
+                        // Exit runs `RunEvent::Exit`, which restores the displays
+                        // unless "keep warmth after quitting" is on.
+                        "quit" => app.exit(0),
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            show_main_window(tray.app_handle());
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon() {
+                    tray = tray.icon(icon.clone());
+                }
+                tray.build(app)?;
+            }
+
+            {
+                let handle = app.handle().clone();
+                std::thread::Builder::new()
+                    .name("schedule-tick".into())
+                    .spawn(move || loop {
+                        std::thread::sleep(SCHEDULE_TICK);
+                        let _ = handle.emit("schedule-tick", ());
+                    })?;
+            }
 
             // Created here (not in `manage` before the plugins) so a second
             // instance, which exits inside the single-instance plugin, never
@@ -925,14 +1092,19 @@ fn main() {
                 .find(|w| w.label == "main")
                 .ok_or("tauri.conf.json has no main window")?
                 .clone();
-            tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?.build()?;
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+                .visible(!start_hidden)
+                .build()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             list_displays,
             apply_display_gamma,
             restore_display_gamma,
-            set_keep_gamma_on_exit
+            set_keep_gamma_on_exit,
+            set_close_to_tray,
+            get_autostart,
+            set_autostart
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Night Light");
@@ -962,6 +1134,8 @@ mod tests {
         initial: GammaRamp,
         installed: StdMutex<Option<GammaRamp>>,
         writes: StdMutex<usize>,
+        /// Every ramp the mock accepted, in order.
+        history: StdMutex<Vec<GammaRamp>>,
     }
 
     impl MockBackend {
@@ -971,6 +1145,7 @@ mod tests {
                 initial,
                 installed: StdMutex::new(None),
                 writes: StdMutex::new(0),
+                history: StdMutex::new(Vec::new()),
             }
         }
         fn current(&self) -> GammaRamp {
@@ -991,7 +1166,41 @@ mod tests {
             }
             *self.installed.lock().unwrap() = Some(*ramp);
             *self.writes.lock().unwrap() += 1;
+            self.history.lock().unwrap().push(*ramp);
             true
+        }
+    }
+
+    /// A fade on a range-limited display: each tick asks for slightly more
+    /// warmth than the driver allows. The screen must never flash back toward
+    /// neutral (the old search restarted at half strength every tick).
+    #[test]
+    fn limited_fade_never_flashes_less_warm() {
+        let ctl = GammaController::new(MockBackend::new(20000, GammaRamp::identity()));
+        ctl.apply(1, (1.0, 0.5, 0.5), 100.0);
+        for (i, g) in [0.48, 0.46, 0.44, 0.42, 0.40].into_iter().enumerate() {
+            let before = ctl.backend.current().green[255];
+            ctl.backend.history.lock().unwrap().clear();
+            let res = ctl.apply(2 + i as u64, (1.0, g, g), 100.0);
+            assert!(res.applied && res.strength > 0.0 && res.strength < 1.0);
+            let greens: Vec<u16> = ctl.backend.history.lock().unwrap().iter().map(|r| r.green[255]).collect();
+            assert!(!greens.is_empty());
+            // At most a ~3% dip on the first accepted write, then only warmer.
+            assert!(greens[0] <= before + 1200, "tick {i}: flashed from {before} to {}", greens[0]);
+            assert!(greens.windows(2).all(|w| w[1] <= w[0]), "tick {i}: not monotonic {greens:?}");
+            assert!(ctl.backend.current().max_deviation_from_identity() <= 20000);
+        }
+    }
+
+    #[test]
+    fn hinted_search_finds_the_same_limit_as_the_full_search() {
+        let backend = MockBackend::new(20000, GammaRamp::identity());
+        let base = GammaRamp::identity();
+        let target = GammaRamp::scaled(&base, 1.0, 0.3, 0.3);
+        let full = write_with_limit(&backend, &DisplayId::Screen, &base, &target).unwrap();
+        for hint in [0.05, 0.3, 0.6, 0.9, 1.0] {
+            let s = write_with_limit_from(&backend, &DisplayId::Screen, &base, &target, Some(hint)).unwrap();
+            assert!((s - full).abs() < 0.03, "hint {hint}: {s} vs {full}");
         }
     }
 

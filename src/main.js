@@ -27,6 +27,7 @@ const DEFAULTS = {
   textSize: 16,
   previewTint: true,
   keepOnClose: false,
+  closeToTray: true,
   updateOnStart: true,
   effect: 'normal',       // 'normal' | 'movie' | 'darkroom' | 'grayscale'
   movieUntil: 0,          // timestamp ms, 0 = no active movie timer
@@ -101,6 +102,7 @@ const state = {
   textSize: clampNum(loadSaved('textSize', DEFAULTS.textSize), 13, 22, DEFAULTS.textSize),
   previewTint: Boolean(loadSaved('previewTint', DEFAULTS.previewTint)),
   keepOnClose: Boolean(loadSaved('keepOnClose', DEFAULTS.keepOnClose)),
+  closeToTray: Boolean(loadSaved('closeToTray', DEFAULTS.closeToTray)),
   updateOnStart: Boolean(loadSaved('updateOnStart', DEFAULTS.updateOnStart)),
   effect: ['normal', 'movie', 'darkroom', 'grayscale'].includes(loadSaved('effect', DEFAULTS.effect))
     ? loadSaved('effect', DEFAULTS.effect)
@@ -476,6 +478,30 @@ function clearPauseAndEnable() {
   saveValue('enabled', true);
   saveValue('pauseUntil', 0);
   saveValue('pauseMode', null);
+}
+
+async function syncCloseToTray(on) {
+  if (!IS_NATIVE) return true;
+  try {
+    await invoke('set_close_to_tray', { on: Boolean(on) });
+    return true;
+  } catch {
+    toast('Could not update the close button setting');
+    return false;
+  }
+}
+
+// Whether Night Light starts at sign-in lives in Windows, not localStorage.
+let autostartOn = false;
+
+async function setAutostart(on) {
+  try {
+    autostartOn = Boolean(await invoke('set_autostart', { on: Boolean(on) }));
+  } catch {
+    toast('Could not change Start with Windows');
+  }
+  const box = $('#cfg-autostart');
+  if (box) box.checked = autostartOn;
 }
 
 async function syncKeepOnClose(keep) {
@@ -1169,6 +1195,10 @@ function syncControlsFromState() {
 
   const cfgKeep = $('#cfg-restore-quit');
   if (cfgKeep) cfgKeep.checked = state.keepOnClose;
+  const cfgTray = $('#cfg-close-to-tray');
+  if (cfgTray) cfgTray.checked = state.closeToTray;
+  const cfgAuto = $('#cfg-autostart');
+  if (cfgAuto) cfgAuto.checked = autostartOn;
 
   const cfgUpdStart = $('#cfg-update-on-start');
   if (cfgUpdStart) cfgUpdStart.checked = state.updateOnStart;
@@ -1255,6 +1285,7 @@ function resetSettings() {
     textSize: DEFAULTS.textSize,
     previewTint: DEFAULTS.previewTint,
     keepOnClose: DEFAULTS.keepOnClose,
+    closeToTray: DEFAULTS.closeToTray,
     updateOnStart: DEFAULTS.updateOnStart,
     effect: DEFAULTS.effect,
     movieUntil: 0,
@@ -1266,6 +1297,7 @@ function resetSettings() {
     saveValue(key, state[key]);
   }
   syncKeepOnClose(DEFAULTS.keepOnClose);
+  syncCloseToTray(DEFAULTS.closeToTray);
   applyTheme(state.theme, false);
   applyWidth(state.width, false);
   applyFont(state.font, false);
@@ -1592,6 +1624,18 @@ function bindEvents() {
       e.target.checked = prev;
     }
   });
+  on('#cfg-close-to-tray', 'change', async e => {
+    const prev = state.closeToTray;
+    const next = Boolean(e.target.checked);
+    state.closeToTray = next;
+    saveValue('closeToTray', next);
+    if (!(await syncCloseToTray(next))) {
+      state.closeToTray = prev;
+      saveValue('closeToTray', prev);
+      e.target.checked = prev;
+    }
+  });
+  on('#cfg-autostart', 'change', e => setAutostart(e.target.checked));
   on('#cfg-update-on-start', 'change', e => {
     state.updateOnStart = Boolean(e.target.checked);
     saveValue('updateOnStart', state.updateOnStart);
@@ -1758,9 +1802,16 @@ const boot = (async function boot() {
         state.displays = displays;
       }
       await invoke('set_keep_gamma_on_exit', { keep: state.keepOnClose });
+      await invoke('set_close_to_tray', { on: state.closeToTray });
+      autostartOn = Boolean(await invoke('get_autostart'));
+      syncControlsFromState();
     } catch { /* ignore in non-desktop fixtures */ }
 
     listen('gamma-status', (event) => handleGammaStatus(event.payload)).catch(() => {});
+    // Sent by Rust every 30 s: page timers are throttled while hidden in the tray.
+    listen('schedule-tick', () => {
+      if (!state.previewing) refreshOutput();
+    }).catch(() => {});
 
     try {
       const ver = await getVersion();
@@ -1771,6 +1822,8 @@ const boot = (async function boot() {
     const updField = $('#cfg-update');
     const updStartField = $('#cfg-update-start-field');
     const keepField = $('#cfg-restore-quit-field');
+    const trayField = $('#cfg-tray-field');
+    if (trayField) trayField.style.display = 'none';
     if (updField) updField.style.display = 'none';
     if (updStartField) updStartField.style.display = 'none';
     if (keepField) keepField.style.display = 'none';
@@ -1782,7 +1835,7 @@ const boot = (async function boot() {
     checkForUpdates(false);
   }
 
-  // Periodic 30-second solar schedule tick
+  // Periodic 30-second solar schedule tick (the desktop app also gets one from Rust)
   setInterval(() => {
     if (!state.previewing) refreshOutput();
   }, 30000);

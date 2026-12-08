@@ -25,7 +25,7 @@ const DEFAULTS = {
   location: 'auto',       // 'auto' or 'lat,lon'
   stepSize: 200,
   textSize: 16,
-  previewTint: true,
+  previewTint: !IS_NATIVE,
   keepOnClose: false,
   closeToTray: true,
   updateOnStart: true,
@@ -617,12 +617,17 @@ function stepKelvin(direction) {
 }
 
 function togglePower(force) {
-  const next = typeof force === 'boolean' ? force : !state.enabled;
+  const currentlyPaused = !state.enabled || (state.pauseUntil > Date.now());
+  const next = typeof force === 'boolean' ? force : currentlyPaused;
   state.enabled = next;
   if (next) {
     clearPauseAndEnable();
   } else {
+    state.pauseUntil = 0;
+    state.pauseMode = null;
     saveValue('enabled', false);
+    saveValue('pauseUntil', 0);
+    saveValue('pauseMode', null);
   }
   refreshOutput();
   toast(state.enabled ? 'Night Light enabled' : 'Paused (6500K neutral)');
@@ -655,17 +660,31 @@ function pauseUntilSunrise() {
   const now = new Date();
   const coords = resolveCoordinates(state.location, now);
   const solar = computeSolarTimes(now, coords.lat, coords.lon, coords.tzOffsetMin);
-  const nowMin = currentMinutes(now);
-  let minsUntilSunrise = solar.sunrise - nowMin;
-  if (minsUntilSunrise <= 0) minsUntilSunrise += 1440;
+  const srHour = Math.floor(solar.sunrise / 60);
+  const srMin = solar.sunrise % 60;
+  let target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), srHour, srMin, 0, 0);
+  if (target.getTime() <= now.getTime()) {
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 12, 0, 0, 0);
+    const tomorrowCoords = resolveCoordinates(state.location, tomorrow);
+    const tomorrowSolar = computeSolarTimes(tomorrow, tomorrowCoords.lat, tomorrowCoords.lon, tomorrowCoords.tzOffsetMin);
+    target = new Date(
+      tomorrow.getFullYear(),
+      tomorrow.getMonth(),
+      tomorrow.getDate(),
+      Math.floor(tomorrowSolar.sunrise / 60),
+      tomorrowSolar.sunrise % 60,
+      0,
+      0,
+    );
+  }
   state.enabled = true;
-  state.pauseUntil = Date.now() + minsUntilSunrise * 60 * 1000;
+  state.pauseUntil = target.getTime();
   state.pauseMode = 'sunrise';
   saveValue('enabled', true);
   saveValue('pauseUntil', state.pauseUntil);
   saveValue('pauseMode', 'sunrise');
   refreshOutput();
-  toast(`Paused until sunrise (${formatMinutes(solar.sunrise)})`);
+  toast(`Paused until sunrise (${formatMinutes(target.getHours() * 60 + target.getMinutes())})`);
 }
 
 /**
@@ -818,9 +837,11 @@ function applyChannelReadout(r, g, b, brightness) {
 function updateHardwareStatusDom() {
   const driverEl = $('#driver-status');
   if (driverEl) driverEl.textContent = formatDriverStatus();
+  const out = evaluateCurrentOutput();
+  const effMode = out.isPaused || state.previewing ? 'normal' : state.effect;
+  updateWindowPreviewTint(out.kelvin, out.brightness, effMode, out.isPaused);
   const res = state.hardwareResult;
   if (IS_NATIVE && state.hardwareActive && res && Array.isArray(res.multipliers) && res.multipliers.length === 3) {
-    const out = evaluateCurrentOutput();
     applyChannelReadout(res.multipliers[0], res.multipliers[1], res.multipliers[2], out.brightness);
   }
 }
@@ -873,16 +894,32 @@ async function drainGammaQueue() {
  * back after sleep, or a monitor was plugged in). Keeps the status line honest
  * without waiting for the next colour change.
  */
+async function refreshDisplayList() {
+  if (!IS_NATIVE) return;
+  try {
+    const displays = await invoke('list_displays');
+    if (Array.isArray(displays) && displays.length > 0) {
+      state.displays = displays;
+      const dispEl = $('#display-list');
+      if (dispEl) dispEl.textContent = state.displays.join(', ');
+    }
+  } catch { /* ignore */ }
+}
+
 function handleGammaStatus(payload) {
   if (!IS_NATIVE || !payload || typeof payload.seq !== 'number') return;
   const res = payload.result;
   if (!res || typeof res.applied !== 'boolean') return;
   if (payload.seq < hardwareSeq) return; // a newer apply/restore result already arrived
+  const prevTotal = state.hardwareResult?.displaysTotal;
   state.hardwareActive = res.applied;
   state.hardwareResult = res;
   // An apply that reached no display isn't recorded as applied (so it is retried);
   // once the native side has warmed a display for it, it counts as applied.
   if (res.applied && payload.seq === hardwareSeq && hardwareKey) lastAppliedKey = hardwareKey;
+  if (typeof res.displaysTotal === 'number' && (res.displaysTotal !== prevTotal || res.displaysTotal !== state.displays.length)) {
+    refreshDisplayList();
+  }
   updateHardwareStatusDom();
 }
 
@@ -903,7 +940,8 @@ function pushGammaToHardware(kelvin, brightness, effect, isPaused) {
 
 function updateWindowPreviewTint(kelvin, brightness, effect, isPaused) {
   const root = document.documentElement;
-  if (!state.previewTint || isPaused || effect === 'darkroom') {
+  const useOverlay = state.previewTint || (IS_NATIVE && !state.hardwareActive);
+  if (!useOverlay || isPaused || effect === 'darkroom') {
     root.style.setProperty('--tint-alpha', '0');
     root.style.setProperty('--dim-alpha', '0');
     return;
@@ -993,6 +1031,7 @@ function refreshOutput() {
   const effBrightness = out.isPaused ? 100 : out.brightness;
   // The 24h preview shows the solar curve, so active effects step aside.
   const effMode = out.isPaused || state.previewing ? 'normal' : state.effect;
+  document.documentElement.setAttribute('data-effect', state.previewing ? effMode : state.effect);
   // Build from the effective values, so a paused display reads neutral even
   // while an effect such as Darkroom is still selected.
   const ramp = buildGammaRamp(effKelvin, effBrightness, effMode);
@@ -1271,6 +1310,7 @@ function resetSettings() {
     theme: DEFAULTS.theme,
     width: DEFAULTS.width,
     font: DEFAULTS.font,
+    outline: DEFAULTS.outline,
     enabled: true,
     mode: DEFAULTS.mode,
     dayK: DEFAULTS.dayK,
@@ -1301,6 +1341,7 @@ function resetSettings() {
   applyTheme(state.theme, false);
   applyWidth(state.width, false);
   applyFont(state.font, false);
+  toggleOutline(state.outline === 'on');
   applyEffect(state.effect, false, { refresh: false });
   syncControlsFromState();
   renderSidebar();
@@ -1339,8 +1380,9 @@ function toggleSettings(force) {
 
 let pendingUpdate = null;
 let checkingUpdates = false;
+let installingUpdate = false;
 async function checkForUpdates(manual = false) {
-  if (!IS_NATIVE || checkingUpdates) return;
+  if (!IS_NATIVE || checkingUpdates || installingUpdate) return;
   checkingUpdates = true;
   const btn = $('#cfg-check');
   const hint = $('#cfg-update-hint');
@@ -1425,22 +1467,29 @@ function bindEvents() {
       saveValue('dayK', state.dayK);
     }
     clearPauseAndEnable();
+    if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
+    renderSidebar();
     refreshOutput();
   });
   on('#slider-sunset', 'input', e => {
     state.sunsetK = Number(e.target.value);
     clearPauseAndEnable();
+    if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
     saveValue('sunsetK', state.sunsetK);
+    renderSidebar();
     refreshOutput();
   });
   on('#slider-night', 'input', e => {
     state.nightK = Number(e.target.value);
     clearPauseAndEnable();
+    if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
     saveValue('nightK', state.nightK);
+    renderSidebar();
     refreshOutput();
   });
   on('#slider-brightness', 'input', e => {
     state.brightness = Number(e.target.value);
+    clearPauseAndEnable();
     saveValue('brightness', state.brightness);
     refreshOutput();
   });
@@ -1573,8 +1622,11 @@ function bindEvents() {
     const btn = e.target.closest('button[data-val]');
     if (!btn) return;
     state.mode = btn.dataset.val === 'manual' ? 'manual' : 'solar';
+    clearPauseAndEnable();
+    if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
     saveValue('mode', state.mode);
     syncControlsFromState();
+    renderSidebar();
     refreshOutput();
   });
   on('#cfg-transition', 'click', e => {
@@ -1646,21 +1698,26 @@ function bindEvents() {
     $('#update')?.classList.remove('on');
   });
   on('#update-go', 'click', async () => {
-    if (!pendingUpdate) return;
+    if (!pendingUpdate || installingUpdate) return;
+    installingUpdate = true;
     const goBtn = $('#update-go');
+    const checkBtn = $('#cfg-check');
     if (goBtn) {
       goBtn.disabled = true;
       goBtn.textContent = 'Installing…';
     }
+    if (checkBtn) checkBtn.disabled = true;
     try {
       await pendingUpdate.downloadAndInstall();
       await relaunch();
     } catch {
+      installingUpdate = false;
       toast('Update installation failed');
       if (goBtn) {
         goBtn.disabled = false;
         goBtn.textContent = 'Update';
       }
+      if (checkBtn) checkBtn.disabled = false;
     }
   });
   on('#cfg-reset', 'click', () => resetSettings());
@@ -1796,16 +1853,11 @@ const boot = (async function boot() {
   bindEvents();
 
   if (IS_NATIVE) {
-    try {
-      const displays = await invoke('list_displays');
-      if (Array.isArray(displays) && displays.length > 0) {
-        state.displays = displays;
-      }
-      await invoke('set_keep_gamma_on_exit', { keep: state.keepOnClose });
-      await invoke('set_close_to_tray', { on: state.closeToTray });
-      autostartOn = Boolean(await invoke('get_autostart'));
-      syncControlsFromState();
-    } catch { /* ignore in non-desktop fixtures */ }
+    await refreshDisplayList();
+    try { await invoke('set_keep_gamma_on_exit', { keep: state.keepOnClose }); } catch { /* ignore */ }
+    try { await invoke('set_close_to_tray', { on: state.closeToTray }); } catch { /* ignore */ }
+    try { autostartOn = Boolean(await invoke('get_autostart')); } catch { /* ignore */ }
+    syncControlsFromState();
 
     listen('gamma-status', (event) => handleGammaStatus(event.payload)).catch(() => {});
     // Sent by Rust every 30 s: page timers are throttled while hidden in the tray.

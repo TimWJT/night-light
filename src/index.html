@@ -33,7 +33,7 @@
   <button class="btn" id="btn-warmer" title="Warmer / less blue (-)">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M5 12h14"/></svg>
   </button>
-  <span id="zoomval" tabindex="0" title="Click to return to schedule (0)">3400K</span>
+  <span id="zoomval" role="button" tabindex="0" title="Click to return to schedule (0)">3400K</span>
   <button class="btn" id="btn-cooler" title="Cooler / more daylight (+)">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
   </button>
@@ -342,13 +342,13 @@
   </div>
 
   <div class="field">
-    <label for="cfg-preview-tint">Window preview tint <b></b></label>
+    <span class="field-label">Window preview tint <b></b></span>
     <label class="check"><input type="checkbox" id="cfg-preview-tint" checked> Tint app window to match warmth</label>
-    <small>Shows the exact color warmth inside this window even in browser builds</small>
+    <small>Shows the exact color warmth inside this window (off by default on Windows when hardware gamma is active)</small>
   </div>
 
   <div class="field" id="cfg-tray-field">
-    <label for="cfg-close-to-tray">Close button <b></b></label>
+    <span class="field-label">Close button <b></b></span>
     <label class="check"><input type="checkbox" id="cfg-close-to-tray" checked> Keep running in the tray when I close the window</label>
     <small>The schedule keeps working. To stop it, right-click the tray icon and pick Quit Night Light</small>
     <label class="check"><input type="checkbox" id="cfg-autostart"> Start Night Light when I sign in to Windows</label>
@@ -356,13 +356,13 @@
   </div>
 
   <div class="field" id="cfg-restore-quit-field">
-    <label for="cfg-restore-quit">On quit <b></b></label>
+    <span class="field-label">On quit <b></b></span>
     <label class="check"><input type="checkbox" id="cfg-restore-quit"> Keep warmth active after quitting</label>
     <small>Off: puts your display's original gamma back when you quit</small>
   </div>
 
   <div class="field" id="cfg-update-start-field">
-    <label for="cfg-update-on-start">Startup check <b></b></label>
+    <span class="field-label">Startup check <b></b></span>
     <label class="check"><input type="checkbox" id="cfg-update-on-start" checked> Check for updates on startup</label>
     <small>Off: the app never contacts the update server on its own</small>
   </div>

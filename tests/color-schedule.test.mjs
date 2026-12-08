@@ -506,3 +506,98 @@ test('gamma-status marks an apply that reached no display as applied once a disp
   await ctx.pushGammaToHardware(2300, 100, 'normal', false);
   assert.equal(calls, before, 'same colour is not re-sent once the native side reports it applied');
 });
+
+test('togglePower resumes in a single click when paused for 1h or until sunrise', () => {
+  const ctx = loadEngine();
+  ctx.pauseForOneHour();
+  assert.equal(ctx.evaluateCurrentOutput().isPaused, true);
+  ctx.togglePower();
+  assert.equal(ctx.evaluateCurrentOutput().isPaused, false);
+  assert.equal(ctx._storage.get('nightlight.pauseUntil'), '0');
+  assert.equal(ctx._storage.get('nightlight.pauseMode'), 'null');
+
+  ctx.pauseUntilSunrise();
+  assert.equal(ctx.evaluateCurrentOutput().isPaused, true);
+  ctx.togglePower();
+  assert.equal(ctx.evaluateCurrentOutput().isPaused, false);
+});
+
+test('temperature sliders exit Movie/Darkroom mode and brightness slider clears pause', () => {
+  const ctx = loadEngine({
+    storage: {
+      'nightlight.effect': '"movie"',
+      'nightlight.movieUntil': String(Date.now() + 60000),
+      'nightlight.enabled': 'false',
+    },
+  });
+  ctx.bindEvents();
+  ctx._listeners.get('slider-sunset:input')[0]({ target: { value: '3000' } });
+  assert.equal(ctx._storage.get('nightlight.effect'), '"normal"');
+  assert.equal(ctx._storage.get('nightlight.sunsetK'), '3000');
+  assert.equal(ctx._storage.get('nightlight.enabled'), 'true');
+
+  ctx.togglePower(false);
+  ctx._listeners.get('slider-brightness:input')[0]({ target: { value: '80' } });
+  assert.equal(ctx._storage.get('nightlight.brightness'), '80');
+  assert.equal(ctx._storage.get('nightlight.enabled'), 'true');
+});
+
+test('previewTint defaults off on native desktop (no double tint) and falls back if hardware fails', () => {
+  const webCtx = loadEngine();
+  assert.equal(vmGet(webCtx, 'state.previewTint'), true);
+
+  const props = new Map();
+  const nativeCtx = loadEngine({ window: { __TAURI_INTERNALS__: {} } });
+  nativeCtx.document.documentElement.style.setProperty = (k, v) => props.set(k, v);
+  assert.equal(vmGet(nativeCtx, 'state.previewTint'), false);
+
+  nativeCtx.updateWindowPreviewTint(2300, 60, 'normal', false);
+  assert.equal(props.get('--tint-alpha'), '0');
+  assert.equal(props.get('--dim-alpha'), '0');
+
+  vm.runInContext('state.hardwareActive = false;', nativeCtx);
+  nativeCtx.updateWindowPreviewTint(2300, 60, 'normal', false);
+  assert.notEqual(props.get('--tint-alpha'), '0');
+  assert.notEqual(props.get('--dim-alpha'), '0');
+});
+
+test('handleGammaStatus refreshes display list when displaysTotal changes', async () => {
+  let listCalls = 0;
+  const ctx = loadEngine({
+    window: { __TAURI_INTERNALS__: {} },
+    invoke: async (cmd) => {
+      if (cmd === 'list_displays') {
+        listCalls++;
+        return ['DISPLAY1 (Laptop)', 'DISPLAY2 (HDMI)'];
+      }
+      return { applied: true, stale: false, displaysTotal: 1, displaysUpdated: 1, strength: 1, multipliers: [1, 0.6, 0.2], requested: [1, 0.6, 0.2] };
+    },
+  });
+  await ctx.pushGammaToHardware(2300, 100, 'normal', false);
+  const seq = vmGet(ctx, 'hardwareSeq');
+  ctx.handleGammaStatus({
+    seq,
+    result: { applied: true, stale: false, displaysTotal: 2, displaysUpdated: 2, strength: 1, multipliers: [1, 0.6, 0.2], requested: [1, 0.6, 0.2] },
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(listCalls, 1);
+  assert.equal(ctx._elements.get('display-list').textContent, 'DISPLAY1 (Laptop), DISPLAY2 (HDMI)');
+});
+
+test('resetSettings resets outline and syncs closeToTray to native backend', async () => {
+  const calls = [];
+  const ctx = loadEngine({
+    window: { __TAURI_INTERNALS__: {} },
+    storage: { 'nightlight.outline': '"on"', 'nightlight.closeToTray': 'false' },
+    invoke: async (cmd, args) => {
+      calls.push({ cmd, args });
+      return { applied: true, stale: false, displaysTotal: 1, displaysUpdated: 1, strength: 1, multipliers: [1, 1, 1], requested: [1, 1, 1] };
+    },
+  });
+  ctx.resetSettings();
+  await Promise.resolve();
+  assert.equal(ctx._storage.get('nightlight.outline'), '"off"');
+  const trayCall = calls.find(c => c.cmd === 'set_close_to_tray');
+  assert.ok(trayCall);
+  assert.equal(trayCall.args.on, true);
+});

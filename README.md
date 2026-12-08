@@ -2,7 +2,7 @@
 
 A circadian screen warmer and blue-light filter. It warms your display at sunset and bedtime using hardware gamma ramps (`SetDeviceGammaRamp`), calculates sunrise and sunset offline, and stays out of the way.
 
-This app was previously called Flux. It is separate from Windows' built-in Night Light, so turn that off (Settings > System > Display) to avoid doubling up.
+This app was previously called Flux. It is separate from Windows' built-in Night Light and f.lux, so turn those off (Settings > System > Display for Windows Night Light) to avoid doubling up or fighting over the display gamma ramp.
 
 Source and releases: <https://github.com/TimWJT/night-light>
 
@@ -43,7 +43,8 @@ Installers land in `src-tauri/target/release/bundle/`. A local build needs `TAUR
 | **Color Effects** | **Movie Mode** (`4200K` shadow-preserving cinema warmth for 2.5h), **Darkroom Mode** (deep red monochrome LUT for night vision), and **E-Ink Grayscale** (window-only monochrome preview, since Win32 1D gamma LUTs are per-channel). |
 | **Software Dimming** | Smoothly scales display brightness down to 20% alongside color temperature. |
 | **Stays Applied** | Checks every 5 seconds that Windows hasn't reset the gamma table (sleep, lock screen, display changes) and puts the warmth back if it has. Monitors plugged in later are warmed too. |
-| **Clean Exit** | Automatically restores your baseline display gamma when you quit (unless you turn on *Keep warmth active after closing window* in Settings). |
+| **System Tray & Autostart** | Closing the window hides Night Light to the system tray by default so your schedule keeps running. Optional *Start Night Light when I sign in to Windows* launches hidden in the tray. |
+| **Clean Exit** | Automatically restores your baseline display gamma when you quit from the tray or close without tray mode (unless you turn on *Keep warmth active after quitting* in Settings). |
 
 ## Keyboard
 

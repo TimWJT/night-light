@@ -422,6 +422,8 @@ pub fn write_with_limit_from<B: DisplayBackend>(
     if backend.set_ramp(id, target) {
         return Some(1.0);
     }
+    // A hint of 1.0 (the last request fit in full) still walks down from the
+    // top, so the first limited tick of a fade doesn't flash to half strength.
     let h = h.min(1.0);
     // Bisect upward between an accepted `lo` and a rejected `hi`. Every write
     // that succeeds is stronger than the one before, so the screen only warms.
@@ -534,6 +536,14 @@ impl Inner {
             None => self.failed.push((id.clone(), at)),
         }
     }
+
+    fn prune_disconnected(&mut self, current: &[DisplayInfo]) {
+        let is_present = |id: &DisplayId| current.iter().any(|d| d.id == *id);
+        self.baselines.retain(|(id, _)| is_present(id));
+        self.installed.retain(|(id, _, _)| is_present(id));
+        self.failed.retain(|(id, _)| is_present(id));
+        self.limit_hints.retain(|(id, _)| is_present(id));
+    }
 }
 
 pub struct GammaController<B: DisplayBackend> {
@@ -638,6 +648,7 @@ impl<B: DisplayBackend> GammaController<B> {
 
         let displays = self.backend.displays();
         let now = std::time::Instant::now();
+        inner.prune_disconnected(&displays);
         inner.active_request = Some(req);
         inner.failed.clear();
         inner.known_displays = displays.iter().map(|d| d.id.clone()).collect();
@@ -731,7 +742,10 @@ impl<B: DisplayBackend> GammaController<B> {
         }
         let displays = self.backend.displays();
         if displays.iter().map(|d| &d.id).ne(inner.known_displays.iter()) {
-            // A monitor was plugged in, unplugged or swapped: retry failures now.
+            // A monitor was plugged in, unplugged or swapped: prune stale
+            // entries so a new monitor on the same slot gets a fresh baseline,
+            // and retry failures now.
+            inner.prune_disconnected(&displays);
             inner.known_displays = displays.iter().map(|d| d.id.clone()).collect();
             inner.settle_until = Some(now + SETTLE_WINDOW);
         }
@@ -751,16 +765,24 @@ impl<B: DisplayBackend> GammaController<B> {
             let known = inner.installed.iter().find(|(id, _, _)| *id == d.id).map(|(_, r, _)| *r);
             match known {
                 Some(expected) => {
-                    let drifted = match self.backend.get_ramp(&d.id) {
-                        Some(now) => (0..LUT_LEN).any(|i| {
-                            now.red[i].abs_diff(expected.red[i]) > REASSERT_TOLERANCE
-                                || now.green[i].abs_diff(expected.green[i]) > REASSERT_TOLERANCE
-                                || now.blue[i].abs_diff(expected.blue[i]) > REASSERT_TOLERANCE
-                        }),
-                        None => false,
-                    };
-                    if drifted && self.backend.set_ramp(&d.id, &expected) {
-                        written += 1;
+                    match self.backend.get_ramp(&d.id) {
+                        Some(current) => {
+                            let drifted = (0..LUT_LEN).any(|i| {
+                                current.red[i].abs_diff(expected.red[i]) > REASSERT_TOLERANCE
+                                    || current.green[i].abs_diff(expected.green[i]) > REASSERT_TOLERANCE
+                                    || current.blue[i].abs_diff(expected.blue[i]) > REASSERT_TOLERANCE
+                            });
+                            if drifted {
+                                if self.backend.set_ramp(&d.id, &expected) {
+                                    written += 1;
+                                } else {
+                                    inner.mark_failed(&d.id, now);
+                                }
+                            }
+                        }
+                        // Some drivers can't read the ramp back but still accept
+                        // writes: leave those alone rather than mark them failed.
+                        None => {}
                     }
                 }
                 None => match self.write_display(&mut inner, &d.id, req) {
@@ -1065,6 +1087,7 @@ fn main() {
                             last_tick = tick;
                             if gap > REASSERT_INTERVAL * RESUME_GAP_FACTOR {
                                 ctl.note_resume(std::time::Instant::now());
+                                let _ = handle.emit("schedule-tick", ());
                             }
                             ctl.reassert();
                             if let Some(status) = ctl.take_status_change() {
@@ -1608,5 +1631,95 @@ mod tests {
                 assert_eq!([ramp.red[i], ramp.green[i], ramp.blue[i]], want[j], "{k}K {pct}% {effect} [{i}]");
             }
         }
+    }
+
+    #[test]
+    fn reassert_marks_display_failed_when_rewrite_fails_and_emits_status() {
+        let ctl = GammaController::new(SwitchBackend::new([true, true, true]));
+        let res = ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+        assert_eq!((res.displays_total, res.displays_updated), (2, 2));
+
+        // Display 2 suddenly stops accepting ramps (e.g. HDR enabled).
+        ctl.backend.allow[1].store(false, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        ctl.reassert_at(t0 + std::time::Duration::from_secs(5));
+
+        let ev = ctl.take_status_change().expect("failure is reported to UI");
+        assert_eq!((ev.result.displays_total, ev.result.displays_updated), (2, 1));
+        assert_eq!(ev.result.strength, 0.0);
+
+        // Cooldown prevents hammering D2 on the next 5s tick.
+        let attempts_after_fail = ctl.backend.attempts(2);
+        ctl.reassert_at(t0 + std::time::Duration::from_secs(10));
+        assert_eq!(ctl.backend.attempts(2), attempts_after_fail);
+    }
+
+    #[test]
+    fn disconnected_display_is_pruned_so_hot_swap_re_snapshots_baseline() {
+        struct HotSwapBackend {
+            d2_connected: AtomicBool,
+            d2_ramp: StdMutex<GammaRamp>,
+        }
+        impl HotSwapBackend {
+            fn dev(n: u16) -> DisplayId {
+                let mut name = [0u16; 32];
+                name[0] = n;
+                DisplayId::Device(name)
+            }
+        }
+        impl DisplayBackend for HotSwapBackend {
+            fn displays(&self) -> Vec<DisplayInfo> {
+                let mut out = vec![DisplayInfo { id: Self::dev(1), label: "D1".into() }];
+                if self.d2_connected.load(Ordering::SeqCst) {
+                    out.push(DisplayInfo { id: Self::dev(2), label: "D2".into() });
+                }
+                out
+            }
+            fn get_ramp(&self, id: &DisplayId) -> Option<GammaRamp> {
+                if *id == Self::dev(2) {
+                    Some(*self.d2_ramp.lock().unwrap())
+                } else {
+                    Some(GammaRamp::identity())
+                }
+            }
+            fn set_ramp(&self, id: &DisplayId, ramp: &GammaRamp) -> bool {
+                if *id == Self::dev(2) {
+                    *self.d2_ramp.lock().unwrap() = *ramp;
+                }
+                true
+            }
+        }
+
+        let old_cal = build_gamma_ramp(1.0, 0.99, 0.99, 100.0);
+        let new_cal = build_gamma_ramp(1.0, 0.95, 0.94, 100.0);
+        let ctl = GammaController::new(HotSwapBackend {
+            d2_connected: AtomicBool::new(true),
+            d2_ramp: StdMutex::new(old_cal),
+        });
+        ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+
+        // Unplug D2, reassert sees disconnect and prunes old baseline.
+        ctl.backend.d2_connected.store(false, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        ctl.reassert_at(t0 + std::time::Duration::from_secs(5));
+
+        // Plug a different monitor with `new_cal` into slot D2.
+        *ctl.backend.d2_ramp.lock().unwrap() = new_cal;
+        ctl.backend.d2_connected.store(true, Ordering::SeqCst);
+        ctl.reassert_at(t0 + std::time::Duration::from_secs(10));
+
+        // Restoring must put `new_cal` back, not `old_cal`.
+        ctl.restore(2);
+        assert_eq!(*ctl.backend.d2_ramp.lock().unwrap(), new_cal);
+    }
+
+    #[test]
+    fn write_with_limit_from_uses_fast_search_when_hint_is_full() {
+        let backend = MockBackend::new(15000, GammaRamp::identity());
+        let base = GammaRamp::identity();
+        let target = GammaRamp::scaled(&base, 1.0, 0.2, 0.2);
+        let s = write_with_limit_from(&backend, &DisplayId::Screen, &base, &target, Some(1.0)).unwrap();
+        assert!(s > 0.0 && s < 1.0);
+        assert!(*backend.writes.lock().unwrap() <= (LIMIT_SEARCH_STEPS as usize) + 1);
     }
 }

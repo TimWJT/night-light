@@ -42,8 +42,8 @@ Installers land in `src-tauri/target/release/bundle/`. A local build needs `TAUR
 | **Lighting Presets** | Sidebar (`o`) with one-click circadian profiles (Recommended, Reduce Eyestrain, Late Night Coding, Working Late, Warm Paper, Cave Painting, Ember Bedtime) and direct Kelvin steps. |
 | **Color Effects** | **Movie Mode** (`4200K` shadow-preserving cinema warmth for 2.5h), **Darkroom Mode** (deep red monochrome LUT for night vision), and **E-Ink Grayscale** (window-only monochrome preview, since Win32 1D gamma LUTs are per-channel). |
 | **Software Dimming** | Smoothly scales display brightness down to 20% alongside color temperature. |
-| **Stays Applied** | Checks every 5 seconds that Windows hasn't reset the gamma table (sleep, lock screen, display changes) and puts the warmth back if it has. Monitors plugged in later are warmed too. |
-| **System Tray & Autostart** | Closing the window hides Night Light to the system tray by default so your schedule keeps running. Optional *Start Night Light when I sign in to Windows* launches hidden in the tray. |
+| **Stays Applied** | Puts the warmth straight back when Windows resets the gamma table (after sleep, unlock, display changes or the screen turning back on), then checks again a few seconds later. It also checks every 5 seconds while the window is open and every minute from the tray. Monitors plugged in later are warmed too. |
+| **System Tray & Autostart** | Closing the window hides Night Light to the system tray by default so your schedule keeps running. In the tray the window's web view is shut down and the schedule runs natively, so Night Light uses about 3 MB of private memory, 5 MB of RAM and one process there (down from ~234 MB / 483 MB and seven), with no timer threads of its own. Optional *Start Night Light when I sign in to Windows* launches straight into the tray without loading the window at all. |
 | **Clean Exit** | Automatically restores your baseline display gamma when you quit from the tray or close without tray mode (unless you turn on *Keep warmth active after quitting* in Settings). |
 
 ## Keyboard
@@ -76,7 +76,13 @@ tests/               node --test suite
 dist/                index.html + startup.js + app.css + app.js (what Tauri bundles)
 dist-standalone/     Night Light.html — single-file standalone build
 src-tauri/           the native shell
-  src/main.rs        Win32 GDI SetDeviceGammaRamp / EnumDisplayDevicesW + exit restoration
+  src/main.rs        Win32 GDI SetDeviceGammaRamp / EnumDisplayDevicesW + exit restoration, tray lifecycle
+  src/schedule.rs    the solar schedule ported from main.js; runs while the window is closed
+  src/ticks.rs       30 s schedule / gamma check timers and sleep/unlock/display wake-ups, on the main thread
+  src/schedule_parity.rs  test vectors made by tools/gen-parity.mjs from main.js
+tools/measure.ps1    memory / CPU / thread numbers for a build (tray or window open)
+tools/threads.ps1    names and origins of a running process's threads
+tools/gen-parity.mjs regenerate schedule_parity.rs after changing the schedule maths
   tauri.conf.json    window and bundle configuration
 ```
 

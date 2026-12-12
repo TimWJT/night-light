@@ -241,8 +241,10 @@ function resolveCoordinates(locationStr, date = new Date()) {
  * using the NOAA solar position equations.
  */
 function computeSolarTimes(date = new Date(), lat = 38.0, lon = 0.0, tzOffsetMin = -date.getTimezoneOffset()) {
-  const startOfYear = new Date(date.getFullYear(), 0, 0);
-  const dayOfYear = Math.floor((date - startOfYear) / 86400000);
+  // Calendar day of the year (1 Jan = 1), free of DST hour shifts; matches schedule.rs.
+  const dayOfYear = Math.round(
+    (Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) - Date.UTC(date.getFullYear(), 0, 0)) / 86400000,
+  );
   const rad = Math.PI / 180;
   const gamma = ((2 * Math.PI) / 365) * (dayOfYear - 1);
 
@@ -938,6 +940,43 @@ function pushGammaToHardware(kelvin, brightness, effect, isPaused) {
   return drainGammaQueue();
 }
 
+/**
+ * Sends the schedule settings to the native side whenever they change. When
+ * Night Light closes to the tray the webview is destroyed and Rust carries on
+ * the schedule from these (schedule.rs mirrors evaluateCurrentOutput).
+ */
+let lastPushedSchedule = '';
+function pushScheduleToNative() {
+  if (!IS_NATIVE) return;
+  const now = new Date();
+  const coords = resolveCoordinates(state.location, now);
+  const systemOffset = -now.getTimezoneOffset();
+  const config = {
+    enabled: state.enabled,
+    mode: state.mode,
+    dayK: state.dayK,
+    sunsetK: state.sunsetK,
+    nightK: state.nightK,
+    manualK: state.manualK,
+    brightness: state.brightness,
+    transition: state.transition,
+    wakeTime: state.wakeTime,
+    location: state.location,
+    effect: state.effect,
+    movieUntil: state.movieUntil,
+    pauseUntil: state.pauseUntil,
+    // A preset city in another timezone: Rust has no timezone database, so it
+    // gets that city's offset (refreshed whenever the window is open).
+    fixedTzOffsetMin: coords.tzOffsetMin !== systemOffset ? coords.tzOffsetMin : null,
+    keepOnClose: state.keepOnClose,
+    closeToTray: state.closeToTray,
+  };
+  const json = JSON.stringify(config);
+  if (json === lastPushedSchedule) return;
+  lastPushedSchedule = json;
+  invoke('set_schedule', { config }).catch(() => { lastPushedSchedule = ''; });
+}
+
 function updateWindowPreviewTint(kelvin, brightness, effect, isPaused) {
   const root = document.documentElement;
   const useOverlay = state.previewTint || (IS_NATIVE && !state.hardwareActive);
@@ -1164,6 +1203,7 @@ function refreshOutput() {
   renderSolarCurve(out);
   updateWindowPreviewTint(out.kelvin, out.brightness, effMode, out.isPaused);
   pushGammaToHardware(out.kelvin, out.brightness, effMode, out.isPaused);
+  pushScheduleToNative();
 }
 
 function renderSidebar() {
@@ -1675,6 +1715,7 @@ function bindEvents() {
       saveValue('keepOnClose', prev);
       e.target.checked = prev;
     }
+    pushScheduleToNative();
   });
   on('#cfg-close-to-tray', 'change', async e => {
     const prev = state.closeToTray;
@@ -1686,6 +1727,7 @@ function bindEvents() {
       saveValue('closeToTray', prev);
       e.target.checked = prev;
     }
+    pushScheduleToNative();
   });
   on('#cfg-autostart', 'change', e => setAutostart(e.target.checked));
   on('#cfg-update-on-start', 'change', e => {

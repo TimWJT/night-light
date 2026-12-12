@@ -25,6 +25,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod schedule;
+mod ticks;
+
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,9 +42,6 @@ const BASELINE_TOLERANCE: u16 = 6554; // ~10% of full scale
 /// Binary-search iterations when the driver rejects the requested ramp.
 const LIMIT_SEARCH_STEPS: u32 = 7;
 
-/// How often the installed ramps are checked against what Windows reports.
-const REASSERT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// How long to wait before retrying a display whose driver rejected a ramp
 /// (avoids hammering permanently unsupported/HDR displays every 5s while still
 /// recovering from transient failures like UAC prompts or monitor sleep).
@@ -55,10 +55,6 @@ const REASSERT_TOLERANCE: u16 = 512;
 /// displays are retried on every reassert tick (not every 60s) for this long,
 /// because that is exactly when transient failures clear up.
 const SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// A wall-clock gap this much longer than `REASSERT_INTERVAL` between two
-/// reassert ticks means the machine was asleep (or the thread was frozen).
-const RESUME_GAP_FACTOR: u32 = 3;
 
 // ---------------------------------------------------------------------------
 // Color math
@@ -610,6 +606,11 @@ impl<B: DisplayBackend> GammaController<B> {
         self.keep_on_exit.store(keep, Ordering::SeqCst);
     }
 
+    /// A sequence number newer than any write so far (for the tray schedule).
+    pub fn next_seq(&self) -> u64 {
+        self.lock().last_seq.saturating_add(1)
+    }
+
     /// Claims `seq` for a write. Returns false if it is stale or we are closing.
     fn claim(inner: &mut Inner, seq: u64) -> bool {
         if inner.closing || seq < inner.last_seq {
@@ -889,16 +890,125 @@ static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(true);
 /// Passed by the "Start with Windows" entry, so a sign-in start stays in the tray.
 const AUTOSTART_ARG: &str = "--minimized";
 
-/// How often the page is told to re-evaluate the schedule. Sent from Rust
-/// because a hidden webview throttles its own timers.
-const SCHEDULE_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+/// True while the main webview exists. Closing to the tray destroys it
+/// (WebView2 is ~95% of the app's memory and nearly all its idle CPU), and the
+/// schedule then runs in Rust from the settings the page last pushed.
+static WEBVIEW_ALIVE: AtomicBool = AtomicBool::new(false);
+static WEBVIEW_CREATING: AtomicBool = AtomicBool::new(false);
+/// Set when the window is closed with close-to-tray off: only then may the
+/// last window closing quit the app.
+static QUIT_ON_CLOSE: AtomicBool = AtomicBool::new(false);
+/// A hidden start with no saved schedule builds a hidden webview once, so the
+/// page can push its settings; it is destroyed right after.
+static DESTROY_AFTER_PUSH: AtomicBool = AtomicBool::new(false);
+
+struct Engine {
+    cfg: Mutex<Option<schedule::ScheduleConfig>>,
+    last_key: Mutex<Option<String>>,
+    path: Option<std::path::PathBuf>,
+}
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+/// Applies the schedule from Rust when no webview is driving the display.
+/// `force` rewrites even if the target is unchanged (the page may have left a
+/// preview on screen).
+fn run_engine(force: bool) {
+    if WEBVIEW_ALIVE.load(Ordering::SeqCst) {
+        return;
+    }
+    let (Some(engine), Some(ctl)) = (ENGINE.get(), CONTROLLER.get()) else { return };
+    let Some(cfg) = engine.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+    let target = schedule::evaluate(&cfg, &schedule::system_clock());
+    let key = target.key();
+    let mut last = engine.last_key.lock().unwrap_or_else(|e| e.into_inner());
+    if !force && last.as_deref() == Some(key.as_str()) {
+        return;
+    }
+    let seq = ctl.next_seq();
+    let res = if target.paused {
+        ctl.restore(seq)
+    } else {
+        ctl.apply(seq, effect_multipliers(target.kelvin, &target.effect), target.brightness)
+    };
+    if !res.stale {
+        *last = Some(key);
+    }
+}
+
+static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// The 30 s schedule tick: the page re-evaluates while the window is open
+/// (its own timers are throttled when hidden), Rust does it otherwise.
+pub(crate) fn schedule_tick() {
+    if WEBVIEW_ALIVE.load(Ordering::SeqCst) {
+        if let Some(app) = APP.get() {
+            let _ = app.emit("schedule-tick", ());
+        }
+    } else {
+        run_engine(false);
+    }
+}
+
+/// Puts back any ramp Windows reset and tells the page if that changed how
+/// many displays show the warmth.
+pub(crate) fn reassert_tick() {
+    let Some(ctl) = CONTROLLER.get() else { return };
+    ctl.reassert();
+    if let Some(status) = ctl.take_status_change() {
+        if let Some(app) = APP.get() {
+            let _ = app.emit("gamma-status", status);
+        }
+    }
+}
+
+/// After a resume, unlock or display change: failed displays are retried
+/// at once and the schedule catches up.
+pub(crate) fn resumed() {
+    if let Some(ctl) = CONTROLLER.get() {
+        ctl.note_resume(std::time::Instant::now());
+    }
+    schedule_tick();
+    reassert_tick();
+}
+
+fn build_main_window(app: &tauri::AppHandle, visible: bool) -> tauri::Result<()> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+        .cloned()
+        .ok_or_else(|| tauri::Error::WindowNotFound)?;
+    WEBVIEW_ALIVE.store(true, Ordering::SeqCst);
+    let built = tauri::WebviewWindowBuilder::from_config(app, &config)?.visible(visible).build();
+    match &built {
+        Ok(_) => ticks::webview_changed(true),
+        Err(_) => WEBVIEW_ALIVE.store(false, Ordering::SeqCst),
+    }
+    built.map(|_| ())
+}
 
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        return;
     }
+    // WebView2 deadlocks if built on the event-loop thread, so build it off it.
+    if WEBVIEW_CREATING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if build_main_window(&app, true).is_ok() {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.set_focus();
+            }
+        }
+        WEBVIEW_CREATING.store(false, Ordering::SeqCst);
+    });
 }
 
 /// Lives in the app's resource table. The updater (before it runs the
@@ -960,6 +1070,44 @@ fn set_keep_gamma_on_exit(keep: bool, ctl: State<'_, Arc<Controller>>) -> bool {
     keep
 }
 
+/// The page sends its schedule settings whenever they change; saved so a
+/// sign-in start can run the schedule without building a webview.
+#[tauri::command]
+async fn set_schedule(
+    config: schedule::ScheduleConfig,
+    app: tauri::AppHandle,
+    ctl: State<'_, Arc<Controller>>,
+) -> Result<(), String> {
+    ctl.set_keep_on_exit(config.keep_on_close);
+    CLOSE_TO_TRAY.store(config.close_to_tray, Ordering::SeqCst);
+    if let Some(engine) = ENGINE.get() {
+        let changed = {
+            let mut cur = engine.cfg.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = cur.as_ref() != Some(&config);
+            *cur = Some(config.clone());
+            changed
+        };
+        if let (true, Some(path)) = (changed, &engine.path) {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let json = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, json)
+                .and_then(|_| std::fs::rename(&tmp, path))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    if DESTROY_AFTER_PUSH.swap(false, Ordering::SeqCst) {
+        if let Some(window) = app.get_webview_window("main") {
+            if !window.is_visible().unwrap_or(true) {
+                let _ = window.destroy();
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn set_close_to_tray(on: bool) -> bool {
     CLOSE_TO_TRAY.store(on, Ordering::SeqCst);
@@ -1002,20 +1150,26 @@ fn main() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![AUTOSTART_ARG]),
         ))
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { .. } => {
                 if CLOSE_TO_TRAY.load(Ordering::SeqCst) {
-                    // Keep running in the tray so the schedule carries on.
-                    api.prevent_close();
-                    let _ = window.hide();
+                    // Keep running in the tray: the window (and its webview) is
+                    // destroyed and the schedule carries on in Rust.
                     return;
                 }
+                QUIT_ON_CLOSE.store(true, Ordering::SeqCst);
                 // Restore while the window is still on screen, so the user never
                 // sees the desktop flash warm after Night Light disappears.
                 if let Some(ctl) = window.try_state::<Arc<Controller>>() {
                     ctl.shutdown();
                 }
             }
+            tauri::WindowEvent::Destroyed if window.label() == "main" => {
+                WEBVIEW_ALIVE.store(false, Ordering::SeqCst);
+                ticks::webview_changed(false);
+                run_engine(true);
+            }
+            _ => {}
         })
         .setup(move |app| {
             #[cfg(desktop)]
@@ -1056,46 +1210,11 @@ fn main() {
                 tray.build(app)?;
             }
 
-            {
-                let handle = app.handle().clone();
-                std::thread::Builder::new()
-                    .name("schedule-tick".into())
-                    .spawn(move || loop {
-                        std::thread::sleep(SCHEDULE_TICK);
-                        let _ = handle.emit("schedule-tick", ());
-                    })?;
-            }
-
             // Created here (not in `manage` before the plugins) so a second
             // instance, which exits inside the single-instance plugin, never
             // snapshots or touches the displays.
             let ctl = Arc::new(Controller::new(platform_backend()));
             let _ = CONTROLLER.set(ctl.clone());
-            {
-                let ctl = ctl.clone();
-                let handle = app.handle().clone();
-                std::thread::Builder::new()
-                    .name("gamma-reassert".into())
-                    .spawn(move || {
-                        let mut last_tick = std::time::SystemTime::now();
-                        loop {
-                            std::thread::sleep(REASSERT_INTERVAL);
-                            // Wall-clock time keeps running while the PC sleeps,
-                            // so a long gap between ticks means we just resumed.
-                            let tick = std::time::SystemTime::now();
-                            let gap = tick.duration_since(last_tick).unwrap_or_default();
-                            last_tick = tick;
-                            if gap > REASSERT_INTERVAL * RESUME_GAP_FACTOR {
-                                ctl.note_resume(std::time::Instant::now());
-                                let _ = handle.emit("schedule-tick", ());
-                            }
-                            ctl.reassert();
-                            if let Some(status) = ctl.take_status_change() {
-                                let _ = handle.emit("gamma-status", status);
-                            }
-                        }
-                    })?;
-            }
             app.resources_table().add(ExitGuard(ctl.clone()));
             app.manage(ctl);
 
@@ -1107,17 +1226,31 @@ fn main() {
                 previous(info);
             }));
 
-            let config = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|w| w.label == "main")
-                .ok_or("tauri.conf.json has no main window")?
-                .clone();
-            tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
-                .visible(!start_hidden)
-                .build()?;
+            let path = app.path().app_config_dir().ok().map(|d| d.join("schedule.json"));
+            let saved: Option<schedule::ScheduleConfig> = path
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| serde_json::from_slice(&b).ok());
+            if let (Some(cfg), Some(ctl)) = (&saved, CONTROLLER.get()) {
+                ctl.set_keep_on_exit(cfg.keep_on_close);
+                CLOSE_TO_TRAY.store(cfg.close_to_tray, Ordering::SeqCst);
+            }
+            let have_saved = saved.is_some();
+            let _ = ENGINE.set(Engine {
+                cfg: Mutex::new(saved),
+                last_key: Mutex::new(None),
+                path,
+            });
+
+            let _ = APP.set(app.handle().clone());
+            if start_hidden && have_saved {
+                // A sign-in start: no webview until the window is opened.
+                run_engine(true);
+            } else {
+                DESTROY_AFTER_PUSH.store(start_hidden, Ordering::SeqCst);
+                build_main_window(app.handle(), !start_hidden)?;
+            }
+            ticks::start(WEBVIEW_ALIVE.load(Ordering::SeqCst))?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1126,18 +1259,25 @@ fn main() {
             restore_display_gamma,
             set_keep_gamma_on_exit,
             set_close_to_tray,
+            set_schedule,
             get_autostart,
             set_autostart
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Night Light");
 
-    app.run(|_app, event| {
-        if let RunEvent::Exit = event {
+    app.run(|_app, event| match event {
+        // The last window closing (to the tray) must not quit; `app.exit`
+        // from the tray menu carries a code and always goes through.
+        RunEvent::ExitRequested { code: None, api, .. } if !QUIT_ON_CLOSE.load(Ordering::SeqCst) => {
+            api.prevent_exit();
+        }
+        RunEvent::Exit => {
             if let Some(ctl) = CONTROLLER.get() {
                 ctl.shutdown();
             }
         }
+        _ => {}
     });
 }
 

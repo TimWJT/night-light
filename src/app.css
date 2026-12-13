@@ -387,13 +387,149 @@ body {
   border: 1px solid var(--border);
   border-radius: 9px;
   padding: 10px 12px 8px;
-  cursor: ew-resize;
+  cursor: crosshair;
   user-select: none;
+  touch-action: none;
+}
+.curve-plot {
+  position: relative;
+  height: 152px;
 }
 #solar-svg {
   width: 100%;
   height: 152px;
   display: block;
+}
+#curve-handles {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.curve-pt, .curve-fade, .curve-now {
+  position: absolute;
+  transform: translate(-50%, -50%);
+}
+.curve-pt {
+  pointer-events: auto;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  border: 3px solid var(--surface);
+  box-shadow: 0 0 0 1.5px var(--fg-strong), 0 2px 6px rgba(0,0,0,.25);
+  cursor: grab;
+  appearance: none;
+  z-index: 2;
+}
+.curve-pt:active { cursor: grabbing; }
+.curve-pt:hover { box-shadow: 0 0 0 2.5px var(--accent), 0 2px 6px rgba(0,0,0,.25); }
+.curve-pt.selected {
+  width: 24px;
+  height: 24px;
+  box-shadow: 0 0 0 3px var(--accent), 0 2px 8px rgba(0,0,0,.3);
+  z-index: 3;
+}
+.curve-pt:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.curve-fade {
+  pointer-events: auto;
+  width: 14px;
+  height: 14px;
+  background: var(--surface);
+  border: 2px solid var(--fg-strong);
+  transform: translate(-50%, -50%) rotate(45deg);
+  cursor: ew-resize;
+  z-index: 2;
+}
+.curve-fade[hidden] { display: none; }
+.curve-now {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 2px solid var(--fg);
+  z-index: 1;
+}
+
+/* ---------- selected point editor ---------- */
+.point-editor {
+  margin-top: 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 12px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pe-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pe-heading {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+.pe-heading b { color: var(--fg-strong); font-size: 14px; }
+#pe-summary { color: var(--muted); font-size: 13px; }
+.pe-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.pe-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.pe-field input {
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-strong);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  padding: 7px 9px;
+}
+.pe-field input:disabled { opacity: .5; }
+.pe-field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.pe-warmth label { font-weight: 600; font-size: 14px; color: var(--fg-strong); }
+.pe-label { font-size: 12.5px; font-weight: 600; color: var(--muted); margin-bottom: -6px; }
+.pe-shapes button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 7px 4px 6px;
+}
+.pe-shapes svg {
+  width: 40px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.pe-shapes button:disabled { opacity: .45; cursor: default; }
+.pe-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pe-actions .btn { width: auto; padding: 0 12px; }
+.pe-actions .btn:disabled { opacity: .45; cursor: default; }
+@media (max-width: 560px) {
+  .pe-grid { grid-template-columns: 1fr; }
+  .pe-shapes { flex-wrap: wrap; }
 }
 .curve-grid line {
   stroke: var(--border);

@@ -14,15 +14,9 @@ const DEFAULTS = {
   font: 'sans',
   outline: 'off',
   enabled: true,
-  mode: 'solar',          // 'solar' | 'manual'
-  dayK: 6500,
-  sunsetK: 3400,
-  nightK: 2300,
+  mode: 'schedule',       // 'schedule' (your curve) | 'manual'
   manualK: 3400,
   brightness: 100,
-  transition: 'medium',   // 'fast' | 'medium' | 'slow'
-  wakeTime: 7.0,          // hours (07:00)
-  location: 'auto',       // 'auto' or 'lat,lon'
   stepSize: 200,
   textSize: 16,
   previewTint: !IS_NATIVE,
@@ -32,9 +26,13 @@ const DEFAULTS = {
   effect: 'normal',       // 'normal' | 'movie' | 'darkroom' | 'grayscale'
   movieUntil: 0,          // timestamp ms, 0 = no active movie timer
   pauseUntil: 0,          // timestamp ms, 0 = not paused
-  pauseMode: null,        // null | '1h' | 'sunrise'
-  activePreset: 'recommended',
+  pauseMode: null,        // null | '1h' | 'sunrise' (until the curve's morning)
 };
+
+// Curve shapes for the fade into a point; schedule.rs knows the same four.
+const EASES = ['smooth', 'linear', 'easeIn', 'easeOut'];
+const EASE_NAMES = { smooth: 'Smooth', linear: 'Straight', easeIn: 'Slow start', easeOut: 'Fast start' };
+const MAX_POINTS = 12;
 
 const PRESETS = [
   { id: 'recommended', name: 'Recommended Colors', dayK: 6500, sunsetK: 3400, nightK: 2300, tag: '6500 / 3400 / 2300K' },
@@ -87,17 +85,11 @@ const state = {
   font: loadSaved('font', DEFAULTS.font),
   outline: loadSaved('outline', DEFAULTS.outline),
   enabled: Boolean(loadSaved('enabled', DEFAULTS.enabled)),
-  mode: loadSaved('mode', DEFAULTS.mode) === 'manual' ? 'manual' : 'solar',
-  dayK: clampNum(loadSaved('dayK', DEFAULTS.dayK), 1900, 6500, DEFAULTS.dayK),
-  sunsetK: clampNum(loadSaved('sunsetK', DEFAULTS.sunsetK), 1200, 6500, DEFAULTS.sunsetK),
-  nightK: clampNum(loadSaved('nightK', DEFAULTS.nightK), 1200, 6500, DEFAULTS.nightK),
+  mode: loadSaved('mode', DEFAULTS.mode) === 'manual' ? 'manual' : 'schedule',
+  points: null, // filled in by loadPoints() below
+  selectedPoint: 0,
   manualK: clampNum(loadSaved('manualK', DEFAULTS.manualK), 1200, 6500, DEFAULTS.manualK),
   brightness: clampNum(loadSaved('brightness', DEFAULTS.brightness), 20, 100, DEFAULTS.brightness),
-  transition: ['fast', 'medium', 'slow'].includes(loadSaved('transition', DEFAULTS.transition))
-    ? loadSaved('transition', DEFAULTS.transition)
-    : DEFAULTS.transition,
-  wakeTime: clampNum(loadSaved('wakeTime', DEFAULTS.wakeTime), 4, 11, DEFAULTS.wakeTime),
-  location: String(loadSaved('location', DEFAULTS.location) || 'auto'),
   stepSize: clampNum(loadSaved('stepSize', DEFAULTS.stepSize), 50, 500, DEFAULTS.stepSize),
   textSize: clampNum(loadSaved('textSize', DEFAULTS.textSize), 13, 22, DEFAULTS.textSize),
   previewTint: Boolean(loadSaved('previewTint', DEFAULTS.previewTint)),
@@ -110,7 +102,6 @@ const state = {
   movieUntil: Number(loadSaved('movieUntil', 0)) || 0,
   pauseUntil: Number(loadSaved('pauseUntil', 0)) || 0,
   pauseMode: loadSaved('pauseMode', null),
-  activePreset: String(loadSaved('activePreset', DEFAULTS.activePreset)),
   previewing: false,
   previewMinutes: null,
   displays: ['Primary Display (256-entry LUT)'],
@@ -122,6 +113,28 @@ function clampNum(val, min, max, fallback) {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, n));
+}
+
+/** Saved curve, or one built from the 1.3.0 sunset settings (day / sunset / night warmth and wake time). */
+function loadPoints() {
+  const saved = loadSaved('points', null);
+  if (Array.isArray(saved) && saved.length) return normalizePoints(saved);
+  return makePoints(
+    clampNum(loadSaved('dayK', 6500), 1200, 6500, 6500),
+    clampNum(loadSaved('sunsetK', 3400), 1200, 6500, 3400),
+    clampNum(loadSaved('nightK', 2300), 1200, 6500, 2300),
+    Math.round(clampNum(loadSaved('wakeTime', 7), 4, 11, 7) * 60),
+  );
+}
+state.points = loadPoints();
+
+function savePoints() {
+  // normalizePoints makes new objects, so keep the selection by its time.
+  const selT = state.points[state.selectedPoint]?.t;
+  state.points = normalizePoints(state.points);
+  const sel = state.points.findIndex(p => p.t === selT);
+  if (sel >= 0) state.selectedPoint = sel;
+  saveValue('points', state.points);
 }
 
 /**
@@ -174,203 +187,109 @@ function buildGammaRamp(kelvin, brightness = 100, effect = 'normal') {
   return { r: rLut, g: gLut, b: bLut, multipliers: { r: base.r * dim, g: base.g * dim, b: base.b * dim } };
 }
 
-const CITY_TIMEZONES = {
-  '-33.87,151.21': 'Australia/Sydney',
-  '-37.81,144.96': 'Australia/Melbourne',
-  '37.77,-122.42': 'America/Los_Angeles',
-  '40.71,-74.01': 'America/New_York',
-  '51.51,-0.13': 'Europe/London',
-  '35.68,139.65': 'Asia/Tokyo',
-  '1.35,103.82': 'Asia/Singapore',
-};
-
-function getTimeZoneOffsetMinutes(date, timeZone) {
-  if (!timeZone) return -date.getTimezoneOffset();
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23',
-    }).formatToParts(date);
-    const get = type => Number(parts.find(p => p.type === type)?.value || 0);
-    const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'), get('second'));
-    const flooredUtc = Math.floor(date.getTime() / 1000) * 1000;
-    return Math.round((asUtc - flooredUtc) / 60000);
-  } catch {
-    return -date.getTimezoneOffset();
-  }
+function wrapDay(m) {
+  return ((m % 1440) + 1440) % 1440;
 }
 
-/**
- * Estimates latitude & longitude from system standard-time offset when location is 'auto',
- * or parses explicit 'lat,lon' string (with offline IANA timezone lookup for city presets).
- */
-function resolveCoordinates(locationStr, date = new Date()) {
-  if (locationStr && locationStr !== 'auto' && locationStr.includes(',')) {
-    const key = String(locationStr).trim();
-    const [lat, lon] = key.split(',').map(Number);
-    if (Number.isFinite(lat) && Number.isFinite(lon)) {
-      const tz = CITY_TIMEZONES[key] || null;
-      return {
-        lat: clampNum(lat, -66, 66, 0),
-        lon: clampNum(lon, -180, 180, 0),
-        tzOffsetMin: tz ? getTimeZoneOffsetMinutes(date, tz) : -date.getTimezoneOffset(),
-      };
-    }
-  }
-  // Offline estimation from local *standard-time* offset so DST does not shift
-  // the estimated meridian by 15 degrees (~1 hour).
-  const year = date.getFullYear();
-  const janOffset = -new Date(year, 0, 1).getTimezoneOffset();
-  const julOffset = -new Date(year, 6, 1).getTimezoneOffset();
-  const stdOffsetMin = Math.min(janOffset, julOffset);
-  const stdTzHours = stdOffsetMin / 60;
-  const lon = clampNum(stdTzHours * 15, -180, 180, 0);
-  // Default temperate latitude (Sydney/Melbourne for +9.5..+10.5 std, else +38 deg)
-  const lat = stdTzHours >= 9.5 && stdTzHours <= 10.5 ? -34.0 : 38.0;
-  return { lat, lon, tzOffsetMin: -date.getTimezoneOffset() };
+/** The starter curve: daytime at wake, evening warmth at 19:30, bedtime 8 hours before wake. */
+function makePoints(dayK = 6500, eveK = 3400, nightK = 2300, wakeMin = 420) {
+  return normalizePoints([
+    { t: wakeMin, k: dayK, fade: 30, ease: 'smooth' },
+    { t: 1170, k: eveK, fade: 60, ease: 'smooth' },
+    { t: wrapDay(wakeMin - 480), k: nightK, fade: 45, ease: 'smooth' },
+  ]);
 }
 
-/**
- * Computes offline sunrise and sunset in local minutes from midnight [0..1440)
- * using the NOAA solar position equations.
- */
-function computeSolarTimes(date = new Date(), lat = 38.0, lon = 0.0, tzOffsetMin = -date.getTimezoneOffset()) {
-  // Calendar day of the year (1 Jan = 1), free of DST hour shifts; matches schedule.rs.
-  const dayOfYear = Math.round(
-    (Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) - Date.UTC(date.getFullYear(), 0, 0)) / 86400000,
-  );
-  const rad = Math.PI / 180;
-  const gamma = ((2 * Math.PI) / 365) * (dayOfYear - 1);
-
-  // Equation of time (in minutes)
-  const eqTime = 229.18 * (
-    0.000075 +
-    0.001868 * Math.cos(gamma) -
-    0.032077 * Math.sin(gamma) -
-    0.014615 * Math.cos(2 * gamma) -
-    0.040849 * Math.sin(2 * gamma)
-  );
-
-  // Solar declination angle (in radians)
-  const decl =
-    0.006918 -
-    0.399912 * Math.cos(gamma) +
-    0.070257 * Math.sin(gamma) -
-    0.006758 * Math.cos(2 * gamma) +
-    0.000907 * Math.sin(2 * gamma) -
-    0.002697 * Math.cos(3 * gamma) +
-    0.00148 * Math.sin(3 * gamma);
-
-  const latRad = clampNum(lat, -65, 65, 38) * rad;
-  const zenith = 90.833 * rad;
-  const cosHa = (Math.cos(zenith) / (Math.cos(latRad) * Math.cos(decl))) - (Math.tan(latRad) * Math.tan(decl));
-
-  if (cosHa > 1 || cosHa < -1) {
-    return { sunrise: 390, sunset: 1110, noon: 750 };
+/** Cleans a saved or edited curve: whole minutes, one point per minute, sorted. schedule.rs mirrors this. */
+function normalizePoints(raw) {
+  const out = [];
+  for (const p of Array.isArray(raw) ? raw : []) {
+    if (!p || !Number.isFinite(Number(p.t)) || !Number.isFinite(Number(p.k))) continue;
+    const t = wrapDay(Math.round(Number(p.t)));
+    if (out.some(o => o.t === t)) continue;
+    out.push({
+      t,
+      k: Math.round(clampNum(p.k, 1200, 6500, 3400)),
+      fade: Math.round(clampNum(p.fade, 0, 720, 30)),
+      ease: EASES.includes(p.ease) ? p.ease : 'smooth',
+    });
+    if (out.length === MAX_POINTS) break;
   }
-
-  const haDeg = Math.acos(cosHa) / rad;
-  const offsetMin = Number.isFinite(tzOffsetMin) ? tzOffsetMin : -date.getTimezoneOffset();
-  const solarNoon = 720 - 4 * lon - eqTime + offsetMin;
-  const wrapMin = m => ((Math.round(m) % 1440) + 1440) % 1440;
-  const sunrise = wrapMin(solarNoon - haDeg * 4);
-  const sunset = wrapMin(solarNoon + haDeg * 4);
-
-  return {
-    sunrise,
-    sunset,
-    noon: wrapMin(solarNoon),
-  };
+  out.sort((a, b) => a.t - b.t);
+  return out.length ? out : makePoints();
 }
 
-function smoothStepCosine(u) {
+function easeValue(ease, u) {
   const x = Math.min(1, Math.max(0, u));
+  if (ease === 'linear') return x;
+  if (ease === 'easeIn') return x * x;
+  if (ease === 'easeOut') return 1 - (1 - x) * (1 - x);
   return 0.5 - 0.5 * Math.cos(Math.PI * x);
 }
 
 /**
- * Computes the scheduled Kelvin and phase ('Daytime' | 'Sunset' | 'Bedtime')
- * for any minute of the day [0..1440).
+ * The curve at a minute of the day. Each point is where the display arrives at
+ * its warmth; it holds the previous point's warmth until `fade` minutes before,
+ * then bends along `ease`. Fade 0 is an instant step.
  */
-function computeScheduleKelvin(minutesOfDay, solar, cfg = state) {
-  const res = scheduleOnTimeline(minutesOfDay, solar, cfg);
-  res.bedtime = ((Math.round(res.bedtime) % 1440) + 1440) % 1440;
-  return res;
+function curveAt(minutes, points = state.points) {
+  const n = points.length;
+  if (!n) return { kelvin: 6500, prevIndex: -1, nextIndex: -1, fading: false };
+  if (n === 1) return { kelvin: points[0].k, prevIndex: 0, nextIndex: 0, fading: false };
+  const m = wrapDay(minutes);
+  let p = n - 1;
+  for (let i = 0; i < n; i++) {
+    if (points[i].t <= m) p = i; else break;
+  }
+  const q = (p + 1) % n;
+  const prev = points[p];
+  const next = points[q];
+  const span = wrapDay(next.t - prev.t) || 1440;
+  const elapsed = wrapDay(m - prev.t);
+  const fade = Math.min(next.fade, span);
+  const start = span - fade;
+  if (fade > 0 && elapsed > start) {
+    const u = (elapsed - start) / fade;
+    return {
+      kelvin: Math.round(prev.k + (next.k - prev.k) * easeValue(next.ease, u)),
+      prevIndex: p,
+      nextIndex: q,
+      fading: prev.k !== next.k,
+    };
+  }
+  return { kelvin: prev.k, prevIndex: p, nextIndex: q, fading: false };
 }
 
-function scheduleOnTimeline(minutesOfDay, solar, cfg) {
-  const span = cfg.transition === 'fast' ? 10 : cfg.transition === 'slow' ? 60 : 20;
-  const sunrise = solar.sunrise;
-  const sunset = solar.sunset;
-  const wakeMin = Math.round(clampNum(cfg.wakeTime, 4, 11, 7) * 60);
-  // The day runs from the sunrise crossfade to the next one, so a bedtime after
-  // midnight (wake time 08:00 or later) sits past 1440 instead of wrapping to 0.
-  const dayStart = sunrise - span / 2;
-  let m = ((minutesOfDay % 1440) + 1440) % 1440;
-  if (m < dayStart) m += 1440;
-  // Bedtime begins 8 hours (480 min) before wakeTime, typically 22:00 - 03:00
-  let bedtime = ((wakeMin - 480) + 1440) % 1440;
-  if (bedtime < sunrise) bedtime += 1440;
-  if (bedtime <= sunset + span) {
-    bedtime = sunset + span + 60;
-  }
-  // Keep the bedtime crossfade clear of the next sunrise crossfade.
-  bedtime = Math.min(bedtime, dayStart + 1440 - span);
+/** Minutes between a point and the one before it (the most its fade can use). */
+function gapBefore(index, points = state.points) {
+  const n = points.length;
+  if (n < 2) return 1440;
+  const prev = points[(index - 1 + n) % n];
+  return wrapDay(points[index].t - prev.t) || 1440;
+}
 
-  const dayK = cfg.dayK;
-  const sunsetK = cfg.sunsetK;
-  const nightK = cfg.nightK;
+/** When the fade into a point starts, after clamping to the gap before it. */
+function fadeStartOf(index, points = state.points) {
+  const p = points[index];
+  return wrapDay(p.t - Math.min(p.fade, gapBefore(index, points)));
+}
 
-  // Sunrise transition: [sunrise - span/2, sunrise + span/2]
-  const srStart = sunrise - span / 2;
-  const srEnd = sunrise + span / 2;
-  // Sunset transition: [sunset - span/2, sunset + span/2]
-  const ssStart = sunset - span / 2;
-  const ssEnd = sunset + span / 2;
-  // Bedtime transition: [bedtime - span/2, bedtime + span/2]
-  const btStart = bedtime - span / 2;
-  const btEnd = bedtime + span / 2;
+/** The next point (from `minutes`) whose warmth differs from the one before it. */
+function nextChange(minutes, points = state.points) {
+  const n = points.length;
+  if (n < 2) return null;
+  const { nextIndex } = curveAt(minutes, points);
+  for (let step = 0; step < n; step++) {
+    const i = (nextIndex + step) % n;
+    const prev = points[(i - 1 + n) % n];
+    if (points[i].k !== prev.k) return { index: i, point: points[i], prevK: prev.k, start: fadeStartOf(i, points) };
+  }
+  return null;
+}
 
-  if (m >= srStart && m <= srEnd) {
-    const u = smoothStepCosine((m - srStart) / Math.max(1, span));
-    return {
-      kelvin: Math.round(nightK + (dayK - nightK) * u),
-      phase: 'Sunrise',
-      activeSlot: 'day',
-      bedtime,
-    };
-  }
-  if (m > srEnd && m < ssStart) {
-    return { kelvin: dayK, phase: 'Daytime', activeSlot: 'day', bedtime };
-  }
-  if (m >= ssStart && m <= ssEnd) {
-    const u = smoothStepCosine((m - ssStart) / Math.max(1, span));
-    return {
-      kelvin: Math.round(dayK + (sunsetK - dayK) * u),
-      phase: 'Sunset',
-      activeSlot: 'sunset',
-      bedtime,
-    };
-  }
-  if (m > ssEnd && m < btStart) {
-    return { kelvin: sunsetK, phase: 'Sunset', activeSlot: 'sunset', bedtime };
-  }
-  if (m >= btStart && m <= btEnd) {
-    const u = smoothStepCosine((m - btStart) / Math.max(1, span));
-    return {
-      kelvin: Math.round(sunsetK + (nightK - sunsetK) * u),
-      phase: 'Bedtime',
-      activeSlot: 'night',
-      bedtime,
-    };
-  }
-  return { kelvin: nightK, phase: 'Bedtime', activeSlot: 'night', bedtime };
+function phaseName(at, points = state.points) {
+  if (!at.fading) return 'Steady';
+  return points[at.nextIndex].k < points[at.prevIndex].k ? 'Getting warmer' : 'Getting cooler';
 }
 
 function describeKelvin(kelvin, effect = 'normal') {
@@ -549,20 +468,22 @@ function cycleEffect() {
   applyEffect(next, true);
 }
 
+/** A preset keeps your times and shape and swaps the warmth: coolest points get its day warmth, warmest its night warmth, the rest its evening warmth. */
+function presetPoints(preset, points = state.points) {
+  const ks = points.map(p => p.k);
+  const hi = Math.max(...ks);
+  const lo = Math.min(...ks);
+  return points.map(p => ({ ...p, k: p.k === hi ? preset.dayK : p.k === lo ? preset.nightK : preset.sunsetK }));
+}
+
 function selectPreset(presetId, announce = true) {
   const preset = PRESETS.find(p => p.id === presetId);
   if (!preset) return;
-  state.activePreset = preset.id;
-  state.dayK = preset.dayK;
-  state.sunsetK = preset.sunsetK;
-  state.nightK = preset.nightK;
-  state.mode = 'solar';
+  state.points = presetPoints(preset);
+  state.mode = 'schedule';
   clearPauseAndEnable();
   if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
-  saveValue('activePreset', state.activePreset);
-  saveValue('dayK', state.dayK);
-  saveValue('sunsetK', state.sunsetK);
-  saveValue('nightK', state.nightK);
+  savePoints();
   saveValue('mode', state.mode);
   syncControlsFromState();
   renderSidebar();
@@ -584,31 +505,31 @@ function setQuickTemp(kelvin, announce = true) {
   if (announce) toast(`Manual warmth: ${k}K`);
 }
 
+/**
+ * +/- in Manual changes the held warmth. On the curve it changes the point
+ * that sets the current warmth: the one being faded into, or (while steady)
+ * the one held now plus any following points at the same warmth.
+ */
 function stepKelvin(direction) {
-  const nowState = evaluateCurrentOutput();
-  const base = state.mode === 'manual'
-    ? state.manualK
-    : nowState.activeSlot === 'day'
-      ? state.dayK
-      : nowState.activeSlot === 'sunset'
-        ? state.sunsetK
-        : state.nightK;
   const delta = direction * state.stepSize;
-  const next = clampNum(base + delta, 1200, 6500, 3400);
-  let appliedK = next;
+  let appliedK;
   if (state.mode === 'manual') {
-    state.manualK = next;
-    saveValue('manualK', next);
-  } else if (nowState.activeSlot === 'day') {
-    appliedK = clampNum(next, 1900, 6500, 6500);
-    state.dayK = appliedK;
-    saveValue('dayK', state.dayK);
-  } else if (nowState.activeSlot === 'sunset') {
-    state.sunsetK = next;
-    saveValue('sunsetK', state.sunsetK);
+    appliedK = clampNum(state.manualK + delta, 1200, 6500, 3400);
+    state.manualK = appliedK;
+    saveValue('manualK', appliedK);
   } else {
-    state.nightK = next;
-    saveValue('nightK', state.nightK);
+    const pts = state.points;
+    const at = curveAt(currentMinutes(), pts);
+    const n = pts.length;
+    const first = at.fading ? at.nextIndex : at.prevIndex;
+    const oldK = pts[first].k;
+    appliedK = clampNum(oldK + delta, 1200, 6500, 3400);
+    for (let step = 0, i = first; step < n && pts[i].k === oldK; step++, i = (i + 1) % n) {
+      pts[i].k = appliedK;
+      if (at.fading) break;
+    }
+    state.selectedPoint = first;
+    savePoints();
   }
   clearPauseAndEnable();
   if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
@@ -652,6 +573,22 @@ function pauseForOneHour() {
   toast('Paused for 1 hour');
 }
 
+/**
+ * When "morning" is on your curve: the next time it finishes rising to its
+ * coolest warmth. A flat curve falls back to 07:00.
+ */
+function nextMorning(now = new Date(), points = state.points) {
+  const hi = Math.max(...points.map(p => p.k));
+  const n = points.length;
+  const rises = points.filter((p, i) => p.k === hi && points[(i - 1 + n) % n].k < hi).map(p => p.t);
+  const times = rises.length ? rises : [420];
+  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const ahead = Math.min(...times.map(t => wrapDay(t - nowMin) || 1440));
+  const target = new Date(now.getTime() + ahead * 60000);
+  target.setSeconds(0, 0);
+  return target;
+}
+
 function pauseUntilSunrise() {
   if (state.pauseMode === 'sunrise' && state.pauseUntil > Date.now()) {
     clearPauseAndEnable();
@@ -659,26 +596,7 @@ function pauseUntilSunrise() {
     toast('Resumed schedule');
     return;
   }
-  const now = new Date();
-  const coords = resolveCoordinates(state.location, now);
-  const solar = computeSolarTimes(now, coords.lat, coords.lon, coords.tzOffsetMin);
-  const srHour = Math.floor(solar.sunrise / 60);
-  const srMin = solar.sunrise % 60;
-  let target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), srHour, srMin, 0, 0);
-  if (target.getTime() <= now.getTime()) {
-    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 12, 0, 0, 0);
-    const tomorrowCoords = resolveCoordinates(state.location, tomorrow);
-    const tomorrowSolar = computeSolarTimes(tomorrow, tomorrowCoords.lat, tomorrowCoords.lon, tomorrowCoords.tzOffsetMin);
-    target = new Date(
-      tomorrow.getFullYear(),
-      tomorrow.getMonth(),
-      tomorrow.getDate(),
-      Math.floor(tomorrowSolar.sunrise / 60),
-      tomorrowSolar.sunrise % 60,
-      0,
-      0,
-    );
-  }
+  const target = nextMorning();
   state.enabled = true;
   state.pauseUntil = target.getTime();
   state.pauseMode = 'sunrise';
@@ -686,11 +604,11 @@ function pauseUntilSunrise() {
   saveValue('pauseUntil', state.pauseUntil);
   saveValue('pauseMode', 'sunrise');
   refreshOutput();
-  toast(`Paused until sunrise (${formatMinutes(target.getHours() * 60 + target.getMinutes())})`);
+  toast(`Paused until morning (${formatMinutes(target.getHours() * 60 + target.getMinutes())})`);
 }
 
 /**
- * Evaluates current effective Kelvin, phase name, active slot, and solar schedule.
+ * Evaluates the current effective Kelvin, phase name and where we are on the curve.
  */
 function evaluateCurrentOutput(now = new Date()) {
   if (state.pauseUntil > 0 && Date.now() >= state.pauseUntil) {
@@ -714,67 +632,30 @@ function evaluateCurrentOutput(now = new Date()) {
     renderSidebar();
   }
 
-  const coords = resolveCoordinates(state.location, now);
-  const solar = computeSolarTimes(now, coords.lat, coords.lon, coords.tzOffsetMin);
   const mins = state.previewing && state.previewMinutes !== null
     ? state.previewMinutes
     : currentMinutes(now);
-  const sched = computeScheduleKelvin(mins, solar, state);
+  const at = curveAt(mins);
+  const base = { at, minutes: mins, isPaused: false, brightness: state.brightness };
 
   const isPaused = !state.enabled || (state.pauseUntil > Date.now());
   if (isPaused && !state.previewing) {
     return {
+      ...base,
       kelvin: 6500,
       brightness: 100,
-      phase: state.pauseMode === '1h' ? 'Paused (1h)' : state.pauseMode === 'sunrise' ? 'Paused until Sunrise' : 'Paused',
-      activeSlot: sched.activeSlot,
-      solar,
-      bedtime: sched.bedtime,
-      minutes: mins,
-      coords,
+      phase: state.pauseMode === '1h' ? 'Paused (1h)' : state.pauseMode === 'sunrise' ? 'Paused until morning' : 'Paused',
       isPaused: true,
     };
   }
-
   if (state.effect === 'movie' && !state.previewing) {
-    return {
-      kelvin: 4200,
-      brightness: state.brightness,
-      phase: 'Movie Mode',
-      activeSlot: sched.activeSlot,
-      solar,
-      bedtime: sched.bedtime,
-      minutes: mins,
-      coords,
-      isPaused: false,
-    };
+    return { ...base, kelvin: 4200, phase: 'Movie Mode' };
   }
-
   if (state.mode === 'manual' && !state.previewing) {
-    return {
-      kelvin: state.manualK,
-      brightness: state.brightness,
-      phase: 'Manual Hold',
-      activeSlot: 'day',
-      solar,
-      bedtime: sched.bedtime,
-      minutes: mins,
-      coords,
-      isPaused: false,
-    };
+    return { ...base, kelvin: state.manualK, phase: 'Manual Hold' };
   }
-
-  return {
-    kelvin: sched.kelvin,
-    brightness: state.brightness,
-    phase: state.previewing ? `Preview · ${sched.phase}` : sched.phase,
-    activeSlot: sched.activeSlot,
-    solar,
-    bedtime: sched.bedtime,
-    minutes: mins,
-    coords,
-    isPaused: false,
-  };
+  const phase = phaseName(at);
+  return { ...base, kelvin: at.kelvin, phase: state.previewing ? `Preview · ${phase}` : phase };
 }
 
 function kelvinSwatchCss(kelvin) {
@@ -948,26 +829,15 @@ function pushGammaToHardware(kelvin, brightness, effect, isPaused) {
 let lastPushedSchedule = '';
 function pushScheduleToNative() {
   if (!IS_NATIVE) return;
-  const now = new Date();
-  const coords = resolveCoordinates(state.location, now);
-  const systemOffset = -now.getTimezoneOffset();
   const config = {
     enabled: state.enabled,
     mode: state.mode,
-    dayK: state.dayK,
-    sunsetK: state.sunsetK,
-    nightK: state.nightK,
+    points: state.points,
     manualK: state.manualK,
     brightness: state.brightness,
-    transition: state.transition,
-    wakeTime: state.wakeTime,
-    location: state.location,
     effect: state.effect,
     movieUntil: state.movieUntil,
     pauseUntil: state.pauseUntil,
-    // A preset city in another timezone: Rust has no timezone database, so it
-    // gets that city's offset (refreshed whenever the window is open).
-    fixedTzOffsetMin: coords.tzOffsetMin !== systemOffset ? coords.tzOffsetMin : null,
     keepOnClose: state.keepOnClose,
     closeToTray: state.closeToTray,
   };
@@ -1000,75 +870,241 @@ function updateWindowPreviewTint(kelvin, brightness, effect, isPaused) {
   root.style.setProperty('--dim-alpha', dimAlpha.toFixed(3));
 }
 
-function renderSolarCurve(evalOut) {
-  const { solar, minutes, kelvin } = evalOut;
-  const width = 640;
-  const topY = 18;
-  const botY = 138;
-  const kToY = k => {
-    const clamped = clampNum(k, 1200, 6500, 3400);
-    return botY - ((clamped - 1200) / (6500 - 1200)) * (botY - topY);
-  };
-  const mToX = m => (clampNum(m, 0, 1440, 0) / 1440) * width;
+/* ---------- curve graph & point editor ---------- */
+const CURVE_W = 640;
+const CURVE_H = 168;
+const CURVE_TOP = 18;
+const CURVE_BOT = 138;
+const kToY = k => CURVE_BOT - ((clampNum(k, 1200, 6500, 3400) - 1200) / (6500 - 1200)) * (CURVE_BOT - CURVE_TOP);
+const yToK = y => 1200 + ((CURVE_BOT - y) / (CURVE_BOT - CURVE_TOP)) * (6500 - 1200);
+const mToX = m => (clampNum(m, 0, 1440, 0) / 1440) * CURVE_W;
 
-  const pts = [];
-  for (let m = 0; m <= 1440; m += 15) {
-    const s = computeScheduleKelvin(m, solar, state);
-    const x = mToX(m).toFixed(1);
-    const y = kToY(s.kelvin).toFixed(1);
-    pts.push(`${m === 0 ? 'M' : 'L'}${x},${y}`);
-  }
-  const lineD = pts.join(' ');
-  const areaD = `${lineD} L${width},146 L0,146 Z`;
+function curvePath(from, to, step = 5) {
+  const parts = [];
+  const add = m => parts.push(`${parts.length ? 'L' : 'M'}${mToX(m).toFixed(1)},${kToY(curveAt(m).kelvin).toFixed(1)}`);
+  for (let m = from; m < to; m += step) add(m);
+  add(to);
+  return parts.join(' ');
+}
 
-  const lineEl = $('#curve-line');
-  const areaEl = $('#curve-area');
-  if (lineEl) lineEl.setAttribute('d', lineD);
-  if (areaEl) areaEl.setAttribute('d', areaD);
+/** The selected point's fade, drawn thicker. Fades that cross midnight are drawn in two pieces. */
+function selectedFadePath() {
+  const i = state.selectedPoint;
+  const p = state.points[i];
+  if (!p || state.points.length < 2) return '';
+  const start = fadeStartOf(i);
+  if (start === p.t) return '';
+  if (start < p.t) return curvePath(start, p.t, 2);
+  return `${curvePath(start, 1440, 2)} ${curvePath(0, p.t, 2)}`;
+}
 
-  const srLine = $('#grid-sunrise');
-  const ssLine = $('#grid-sunset');
-  if (srLine) {
-    const x = mToX(solar.sunrise).toFixed(1);
-    srLine.setAttribute('x1', x);
-    srLine.setAttribute('x2', x);
-  }
-  if (ssLine) {
-    const x = mToX(solar.sunset).toFixed(1);
-    ssLine.setAttribute('x1', x);
-    ssLine.setAttribute('x2', x);
+function setHandlePos(el, minutes, kelvin) {
+  el.style.left = `${(mToX(minutes) / CURVE_W) * 100}%`;
+  el.style.top = `${(kToY(kelvin) / CURVE_H) * 100}%`;
+}
+
+function renderCurve(evalOut) {
+  const { minutes, kelvin } = evalOut;
+  const lineD = curvePath(0, 1440);
+  $('#curve-line')?.setAttribute('d', lineD);
+  $('#curve-area')?.setAttribute('d', `${lineD} L${CURVE_W},146 L0,146 Z`);
+  $('#curve-sel')?.setAttribute('d', selectedFadePath());
+
+  // Point handles: reuse the elements so a drag or focus survives a redraw.
+  const layer = $('#curve-handles');
+  if (layer && typeof document.createElement === 'function') {
+    const pts = state.points;
+    let handles = [...layer.querySelectorAll('.curve-pt')];
+    while (handles.length < pts.length) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'curve-pt';
+      layer.appendChild(b);
+      handles.push(b);
+    }
+    while (handles.length > pts.length) handles.pop().remove();
+    pts.forEach((p, i) => {
+      const b = handles[i];
+      b.dataset.index = String(i);
+      setHandlePos(b, p.t, p.k);
+      b.style.background = kelvinSwatchCss(p.k);
+      b.classList.toggle('selected', i === state.selectedPoint);
+      b.setAttribute('aria-label', `Point ${i + 1}: ${p.k}K at ${formatMinutes(p.t)}. Arrows move it, Delete removes it`);
+    });
+    let fadeEl = layer.querySelector('.curve-fade');
+    if (!fadeEl) {
+      fadeEl = document.createElement('span');
+      fadeEl.className = 'curve-fade';
+      fadeEl.title = 'Drag to change when the fade starts';
+      layer.appendChild(fadeEl);
+    }
+    const sel = pts[state.selectedPoint];
+    const start = sel ? fadeStartOf(state.selectedPoint) : 0;
+    const showFade = sel && pts.length > 1 && start !== sel.t;
+    fadeEl.hidden = !showFade;
+    if (showFade) setHandlePos(fadeEl, start, curveAt(start).kelvin);
+
+    let nowEl = layer.querySelector('.curve-now');
+    if (!nowEl) {
+      nowEl = document.createElement('span');
+      nowEl.className = 'curve-now';
+      layer.appendChild(nowEl);
+    }
+    setHandlePos(nowEl, minutes, kelvin);
+    nowEl.style.background = kelvinSwatchCss(kelvin);
   }
 
   const curX = mToX(minutes).toFixed(1);
-  const curY = kToY(kelvin).toFixed(1);
   const cursor = $('#curve-cursor');
-  const dot = $('#curve-dot');
   if (cursor) {
     cursor.setAttribute('x1', curX);
     cursor.setAttribute('x2', curX);
   }
-  if (dot) {
-    dot.setAttribute('cx', curX);
-    dot.setAttribute('cy', curY);
-    dot.setAttribute('fill', kelvinSwatchCss(kelvin));
-  }
 
   const timeLabel = $('#curve-time-label');
   if (timeLabel) {
-    timeLabel.innerHTML = `${state.previewing ? 'Preview time' : 'Local time'}: <b>${formatMinutes(minutes)}</b> (${kelvin}K)`;
+    timeLabel.innerHTML = `${state.previewing ? 'Preview time' : 'Now'}: <b>${formatMinutes(minutes)}</b> (${kelvin}K)`;
   }
   const curveWrap = $('#curve-container');
   if (curveWrap) {
     curveWrap.setAttribute('aria-valuenow', String(Math.round(minutes)));
     curveWrap.setAttribute('aria-valuetext', `${formatMinutes(minutes)} (${kelvin}K)`);
   }
+  renderPointEditor();
+}
+
+function renderPointEditor() {
+  const pts = state.points;
+  state.selectedPoint = Math.min(Math.max(0, state.selectedPoint), pts.length - 1);
+  const i = state.selectedPoint;
+  const p = pts[i];
+  if (!p) return;
+  const n = pts.length;
+  const prev = pts[(i - 1 + n) % n];
+  const start = fadeStartOf(i);
+  const fade = wrapDay(p.t - start);
+  const setText = (sel, text) => { const el = $(sel); if (el) el.textContent = text; };
+
+  setText('#pe-title', `Point ${i + 1} of ${n}`);
+  let summary;
+  if (n === 1) summary = `${p.k}K all day. Add a point to make it change.`;
+  else if (prev.k === p.k) summary = `Stays at ${p.k}K through ${formatMinutes(p.t)}`;
+  else if (fade === 0) summary = `Jumps from ${prev.k}K to ${p.k}K at ${formatMinutes(p.t)}`;
+  else summary = `${prev.k}K → ${p.k}K, from ${formatMinutes(start)} to ${formatMinutes(p.t)} (${fade} min)`;
+  setText('#pe-summary', summary);
+
+  const timeEl = $('#pe-time');
+  if (timeEl && document.activeElement !== timeEl) timeEl.value = formatMinutes(p.t);
+  const startEl = $('#pe-start');
+  if (startEl && document.activeElement !== startEl) startEl.value = formatMinutes(start);
+  if (startEl) startEl.disabled = n < 2;
+  const kEl = $('#pe-k');
+  if (kEl) kEl.value = String(p.k);
+  setText('#pe-k-val', `${p.k}K`);
+  setText('#pe-k-desc', describeKelvin(p.k).split(' ')[0]);
+  const sw = $('#pe-swatch');
+  if (sw) sw.style.background = kelvinSwatchCss(p.k);
+
+  const easeSeg = $('#pe-ease');
+  if (easeSeg) {
+    for (const btn of easeSeg.querySelectorAll('button')) {
+      const val = btn.dataset.val;
+      btn.setAttribute('aria-checked', String(val === 'instant' ? p.fade === 0 : p.fade > 0 && val === p.ease));
+      btn.disabled = n < 2;
+    }
+  }
+  const del = $('#pe-delete');
+  if (del) del.disabled = n < 2;
+  const add = $('#pe-add');
+  if (add) add.disabled = n >= MAX_POINTS;
+}
+
+/** Any edit to the curve puts you back on it (out of Manual, pauses and effects) and saves it. */
+function curveEdited({ select } = {}) {
+  if (select) state.selectedPoint = Math.max(0, state.points.indexOf(select));
+  savePoints();
+  state.mode = 'schedule';
+  saveValue('mode', 'schedule');
+  clearPauseAndEnable();
+  if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
+  syncControlsFromState();
+  renderSidebar();
+  refreshOutput();
+}
+
+function addPointAt(minutes) {
+  if (state.points.length >= MAX_POINTS) {
+    toast(`Up to ${MAX_POINTS} points`);
+    return;
+  }
+  const t = wrapDay(Math.round(minutes / 5) * 5);
+  if (state.points.some(p => p.t === t)) {
+    state.selectedPoint = state.points.findIndex(p => p.t === t);
+    refreshOutput();
+    return;
+  }
+  // Starts on the curve as it is, so nothing changes until you drag it.
+  const k = Math.round(curveAt(t).kelvin / 50) * 50;
+  const point = { t, k, fade: 30, ease: 'smooth' };
+  state.points.push(point);
+  curveEdited({ select: point });
+  toast(`Added a point at ${formatMinutes(t)}. Drag it up or down to change the warmth`);
+}
+
+/** "Add point" button: the middle of the longest stretch without one. */
+function addPointInLargestGap() {
+  const pts = state.points;
+  let best = 0;
+  let bestGap = -1;
+  pts.forEach((p, i) => {
+    const g = gapBefore(i);
+    if (g > bestGap) { bestGap = g; best = i; }
+  });
+  addPointAt(pts.length < 2 ? pts[0].t + 720 : pts[best].t - bestGap / 2);
+}
+
+function deleteSelectedPoint() {
+  if (state.points.length < 2) return;
+  const [gone] = state.points.splice(state.selectedPoint, 1);
+  state.selectedPoint = Math.max(0, state.selectedPoint - 1);
+  curveEdited();
+  toast(`Removed the ${formatMinutes(gone.t)} point`);
+}
+
+/** Move the selected point; refuses a minute another point already uses. */
+function moveSelectedPoint(t, k) {
+  const p = state.points[state.selectedPoint];
+  if (!p) return false;
+  const nt = wrapDay(Math.round(t));
+  if (nt !== p.t && state.points.some(o => o !== p && o.t === nt)) return false;
+  p.t = nt;
+  if (k !== undefined) p.k = Math.round(clampNum(k, 1200, 6500, p.k));
+  state.points.sort((a, b) => a.t - b.t);
+  state.selectedPoint = state.points.indexOf(p);
+  return true;
+}
+
+function setSelectedFadeStart(startMin) {
+  const i = state.selectedPoint;
+  const p = state.points[i];
+  if (!p) return;
+  const gap = Math.min(gapBefore(i), 720);
+  const d = wrapDay(p.t - Math.round(startMin));
+  // Dragged past the point itself: snap to no fade rather than wrapping to the longest one.
+  p.fade = d <= gap ? d : (1440 - d < d - gap ? 0 : gap);
+}
+
+function parseTimeInput(value) {
+  const m = /^(\d{1,2}):(\d{2})/.exec(String(value || ''));
+  if (!m) return null;
+  return Number(m[1]) * 60 + Number(m[2]);
 }
 
 function refreshOutput() {
   const out = evaluateCurrentOutput();
   const effKelvin = out.isPaused ? 6500 : Math.round(out.kelvin);
   const effBrightness = out.isPaused ? 100 : out.brightness;
-  // The 24h preview shows the solar curve, so active effects step aside.
+  // The 24h preview shows your curve, so active effects step aside.
   const effMode = out.isPaused || state.previewing ? 'normal' : state.effect;
   document.documentElement.setAttribute('data-effect', state.previewing ? effMode : state.effect);
   // Build from the effective values, so a paused display reads neutral even
@@ -1113,8 +1149,8 @@ function refreshOutput() {
     heroKelvin.innerHTML = `${out.kelvin}K <span id="hero-desc">${describeKelvin(out.kelvin, effMode)}</span>`;
   }
   const heroSub = $('#hero-sub');
+  const change = nextChange(out.minutes);
   if (heroSub) {
-    const wakeStr = formatMinutes(state.wakeTime * 60);
     if (out.isPaused) {
       heroSub.textContent = 'Display is at neutral 6500K daylight';
     } else if (state.effect === 'movie' && !state.previewing) {
@@ -1124,51 +1160,29 @@ function refreshOutput() {
       heroSub.textContent = `Cinema warmth at 4200K · ${hrs}h ${mins}m remaining`;
     } else if (state.mode === 'manual') {
       heroSub.textContent = `Manual hold at ${out.kelvin}K · ${out.brightness}% brightness`;
+    } else if (out.at.fading) {
+      const target = state.points[out.at.nextIndex];
+      heroSub.textContent = `Your curve · fading to ${target.k}K by ${formatMinutes(target.t)}`;
+    } else if (change) {
+      heroSub.textContent = `Your curve · next change starts at ${formatMinutes(change.start)}`;
     } else {
-      heroSub.textContent = `Solar schedule (${out.coords.lat.toFixed(1)}°, ${out.coords.lon.toFixed(1)}°) · Wake at ${wakeStr}`;
+      heroSub.textContent = 'Your curve · the same warmth all day';
     }
   }
 
-  const srEl = $('#stat-sunrise');
-  const ssEl = $('#stat-sunset');
-  const btEl = $('#stat-bedtime');
-  if (srEl) srEl.textContent = formatMinutes(out.solar.sunrise);
-  if (ssEl) ssEl.textContent = formatMinutes(out.solar.sunset);
-  if (btEl) btEl.textContent = formatMinutes(out.bedtime);
+  const setText = (sel, text) => { const el = $(sel); if (el) el.textContent = text; };
+  setText('#stat-next-time', change ? formatMinutes(change.start) : '—');
+  setText('#stat-next-k', change ? `${change.point.k}K` : '—');
+  setText('#stat-next-shape', change ? (change.point.fade === 0 ? 'Instant' : `${EASE_NAMES[change.point.ease]} · ${wrapDay(change.point.t - change.start)}m`) : '—');
 
-  // Sliders & swatches
-  const dayDisplayK = state.mode === 'manual' ? state.manualK : state.dayK;
-  const daySwatch = $('#swatch-day');
-  const sunsetSwatch = $('#swatch-sunset');
-  const nightSwatch = $('#swatch-night');
-  if (daySwatch) daySwatch.style.background = kelvinSwatchCss(dayDisplayK);
-  if (sunsetSwatch) sunsetSwatch.style.background = kelvinSwatchCss(state.sunsetK);
-  if (nightSwatch) nightSwatch.style.background = kelvinSwatchCss(state.nightK);
-
-  const valDay = $('#val-day');
-  const valSunset = $('#val-sunset');
-  const valNight = $('#val-night');
-  const valBri = $('#val-brightness');
-  if (valDay) valDay.textContent = `${dayDisplayK}K`;
-  if (valSunset) valSunset.textContent = `${state.sunsetK}K`;
-  if (valNight) valNight.textContent = `${state.nightK}K`;
-  if (valBri) valBri.textContent = `${state.brightness}%`;
-
-  const descDay = $('#desc-day');
-  const descSunset = $('#desc-sunset');
-  const descNight = $('#desc-night');
-  const descBri = $('#desc-brightness');
-  if (descDay) descDay.textContent = describeKelvin(dayDisplayK).split(' ')[0];
-  if (descSunset) descSunset.textContent = describeKelvin(state.sunsetK).split(' ')[0];
-  if (descNight) descNight.textContent = describeKelvin(state.nightK).split(' ')[0];
-  if (descBri) descBri.textContent = state.brightness === 100 ? 'Full output' : 'Dimmed';
-
-  const cardDay = $('#card-day');
-  const cardSunset = $('#card-sunset');
-  const cardNight = $('#card-night');
-  if (cardDay) cardDay.classList.toggle('active-phase', !out.isPaused && out.activeSlot === 'day');
-  if (cardSunset) cardSunset.classList.toggle('active-phase', !out.isPaused && out.activeSlot === 'sunset');
-  if (cardNight) cardNight.classList.toggle('active-phase', !out.isPaused && out.activeSlot === 'night');
+  // Manual warmth & brightness
+  setText('#val-manual', `${state.manualK}K`);
+  setText('#desc-manual', describeKelvin(state.manualK).split(' ')[0]);
+  const manualSwatch = $('#swatch-manual');
+  if (manualSwatch) manualSwatch.style.background = kelvinSwatchCss(state.manualK);
+  $('#card-manual')?.classList.toggle('active-phase', !out.isPaused && state.mode === 'manual');
+  setText('#val-brightness', `${state.brightness}%`);
+  setText('#desc-brightness', state.brightness === 100 ? 'Full output' : 'Dimmed');
 
   // Mode buttons
   const manualLabel = $('#manual-k-label');
@@ -1179,7 +1193,7 @@ function refreshOutput() {
   const mPauseSr = $('#mode-pause-sunrise');
   const mMovie = $('#mode-movie');
   const mDark = $('#mode-darkroom');
-  if (mSched) mSched.setAttribute('data-active', String(!out.isPaused && state.mode === 'solar' && state.effect === 'normal'));
+  if (mSched) mSched.setAttribute('data-active', String(!out.isPaused && state.mode === 'schedule' && state.effect === 'normal'));
   if (mManual) mManual.setAttribute('data-active', String(!out.isPaused && state.mode === 'manual' && state.effect === 'normal'));
   if (mPause1h) mPause1h.setAttribute('data-active', String(out.isPaused && state.pauseMode === '1h'));
   if (mPauseSr) mPauseSr.setAttribute('data-active', String(out.isPaused && state.pauseMode === 'sunrise'));
@@ -1200,7 +1214,7 @@ function refreshOutput() {
     dispEl.textContent = state.displays.join(', ');
   }
 
-  renderSolarCurve(out);
+  renderCurve(out);
   updateWindowPreviewTint(out.kelvin, out.brightness, effMode, out.isPaused);
   pushGammaToHardware(out.kelvin, out.brightness, effMode, out.isPaused);
   pushScheduleToNative();
@@ -1210,7 +1224,7 @@ function renderSidebar() {
   const presetList = $('#preset-list');
   if (presetList) {
     presetList.innerHTML = PRESETS.map(p => {
-      const active = state.mode === 'solar' && state.dayK === p.dayK && state.sunsetK === p.sunsetK && state.nightK === p.nightK;
+      const active = state.mode === 'schedule' && JSON.stringify(presetPoints(p)) === JSON.stringify(state.points);
       return `<a role="button" tabindex="0" data-preset="${p.id}" class="${active ? 'active' : ''}"><span>${p.name}</span><small>${p.tag}</small></a>`;
     }).join('');
   }
@@ -1233,30 +1247,10 @@ function renderSidebar() {
 }
 
 function syncControlsFromState() {
-  const sDay = $('#slider-day');
-  const sSunset = $('#slider-sunset');
-  const sNight = $('#slider-night');
+  const sManual = $('#slider-manual');
   const sBri = $('#slider-brightness');
-  if (sDay) {
-    sDay.min = state.mode === 'manual' ? '1200' : '1900';
-    sDay.value = String(state.mode === 'manual' ? state.manualK : state.dayK);
-  }
-  if (sSunset) sSunset.value = String(state.sunsetK);
-  if (sNight) sNight.value = String(state.nightK);
+  if (sManual) sManual.value = String(state.manualK);
   if (sBri) sBri.value = String(state.brightness);
-
-  const cfgWake = $('#cfg-waketime');
-  const cfgWakeVal = $('#cfg-waketime-val');
-  if (cfgWake) cfgWake.value = String(state.wakeTime);
-  if (cfgWakeVal) cfgWakeVal.textContent = formatMinutes(state.wakeTime * 60);
-
-  const cfgLoc = $('#cfg-location');
-  if (cfgLoc) cfgLoc.value = state.location;
-  const cfgCoordsVal = $('#cfg-coords-val');
-  if (cfgCoordsVal) {
-    const coords = resolveCoordinates(state.location);
-    cfgCoordsVal.textContent = `${coords.lat.toFixed(1)}°, ${coords.lon.toFixed(1)}°`;
-  }
 
   const cfgStep = $('#cfg-step');
   const cfgStepVal = $('#cfg-step-val');
@@ -1294,18 +1288,6 @@ function syncControlsFromState() {
       btn.setAttribute('aria-checked', String(btn.dataset.val === state.mode));
     }
   }
-  const transSeg = $('#cfg-transition');
-  if (transSeg) {
-    for (const btn of transSeg.querySelectorAll('button')) {
-      btn.setAttribute('aria-checked', String(btn.dataset.val === state.transition));
-    }
-  }
-  const transHint = $('#cfg-transition-hint');
-  if (transHint) {
-    const mins = state.transition === 'fast' ? 10 : state.transition === 'slow' ? 60 : 20;
-    const adj = state.transition === 'fast' ? 'Quick' : state.transition === 'slow' ? 'Slow' : 'Gradual';
-    transHint.textContent = `${adj} ${mins}-minute crossfade at sunrise, sunset and bedtime`;
-  }
 }
 
 let previewTimer = 0;
@@ -1321,7 +1303,7 @@ function start24hPreview() {
   const totalSteps = 96; // 15-min increments across 24 hours (~6.5 seconds)
   const btn = $('#btn-preview');
   if (btn) btn.setAttribute('aria-pressed', 'true');
-  toast('Previewing 24-hour solar cycle…');
+  toast('Previewing your 24-hour curve…');
 
   previewTimer = setInterval(() => {
     elapsedSteps++;
@@ -1353,14 +1335,10 @@ function resetSettings() {
     outline: DEFAULTS.outline,
     enabled: true,
     mode: DEFAULTS.mode,
-    dayK: DEFAULTS.dayK,
-    sunsetK: DEFAULTS.sunsetK,
-    nightK: DEFAULTS.nightK,
+    points: makePoints(),
+    selectedPoint: 0,
     manualK: DEFAULTS.manualK,
     brightness: DEFAULTS.brightness,
-    transition: DEFAULTS.transition,
-    wakeTime: DEFAULTS.wakeTime,
-    location: DEFAULTS.location,
     stepSize: DEFAULTS.stepSize,
     textSize: DEFAULTS.textSize,
     previewTint: DEFAULTS.previewTint,
@@ -1371,11 +1349,11 @@ function resetSettings() {
     movieUntil: 0,
     pauseUntil: 0,
     pauseMode: null,
-    activePreset: DEFAULTS.activePreset,
   });
   for (const key of Object.keys(DEFAULTS)) {
     saveValue(key, state[key]);
   }
+  savePoints();
   syncKeepOnClose(DEFAULTS.keepOnClose);
   syncCloseToTray(DEFAULTS.closeToTray);
   applyTheme(state.theme, false);
@@ -1465,13 +1443,13 @@ function bindEvents() {
   };
 
   const returnToSolar = () => {
-    state.mode = 'solar';
+    state.mode = 'schedule';
     clearPauseAndEnable();
-    saveValue('mode', 'solar');
+    saveValue('mode', 'schedule');
     applyEffect('normal', false);
     syncControlsFromState();
     refreshOutput();
-    toast('Following solar schedule');
+    toast('Following your curve');
   };
 
   on('#btn-power', 'click', () => togglePower());
@@ -1496,34 +1474,15 @@ function bindEvents() {
     toggleSettings();
   });
 
-  // Schedule sliders
-  on('#slider-day', 'input', e => {
-    const val = Number(e.target.value);
-    if (state.mode === 'manual') {
-      state.manualK = clampNum(val, 1200, 6500, DEFAULTS.manualK);
-      saveValue('manualK', state.manualK);
-    } else {
-      state.dayK = clampNum(val, 1900, 6500, DEFAULTS.dayK);
-      saveValue('dayK', state.dayK);
-    }
+  // Manual warmth & brightness sliders
+  on('#slider-manual', 'input', e => {
+    state.manualK = clampNum(Number(e.target.value), 1200, 6500, DEFAULTS.manualK);
+    state.mode = 'manual';
+    saveValue('manualK', state.manualK);
+    saveValue('mode', 'manual');
     clearPauseAndEnable();
     if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
-    renderSidebar();
-    refreshOutput();
-  });
-  on('#slider-sunset', 'input', e => {
-    state.sunsetK = Number(e.target.value);
-    clearPauseAndEnable();
-    if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
-    saveValue('sunsetK', state.sunsetK);
-    renderSidebar();
-    refreshOutput();
-  });
-  on('#slider-night', 'input', e => {
-    state.nightK = Number(e.target.value);
-    clearPauseAndEnable();
-    if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
-    saveValue('nightK', state.nightK);
+    syncControlsFromState();
     renderSidebar();
     refreshOutput();
   });
@@ -1560,52 +1519,119 @@ function bindEvents() {
     applyEffect(state.effect === 'darkroom' ? 'normal' : 'darkroom', true);
   });
 
-  // Interactive 24h curve scrubbing
+  // Curve graph: drag a point (time + warmth), drag the fade handle, click or
+  // drag empty space to preview a time, double-click to add a point.
   const curveWrap = $('#curve-container');
-  if (curveWrap) {
-    let scrubbing = false;
-    let scrubRaf = 0;
-    let pendingClientX = 0;
-    const scrubAt = clientX => {
-      const rect = curveWrap.getBoundingClientRect();
-      if (!rect.width) return;
-      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-      state.previewing = true;
-      state.previewMinutes = Math.round(ratio * 1440);
+  const plot = $('#curve-plot');
+  if (curveWrap && plot) {
+    let drag = null; // 'scrub' | 'point' | 'fade'
+    let dragRaf = 0;
+    let pending = null;
+    const toCurve = (clientX, clientY) => {
+      const rect = plot.getBoundingClientRect();
+      const rx = rect.width ? Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)) : 0;
+      const ry = rect.height ? Math.min(1, Math.max(0, (clientY - rect.top) / rect.height)) : 0;
+      return { minutes: rx * 1440, kelvin: yToK(ry * CURVE_H) };
+    };
+    const applyDrag = ({ x, y }) => {
+      const { minutes, kelvin } = toCurve(x, y);
+      if (drag === 'scrub') {
+        state.previewing = true;
+        state.previewMinutes = Math.round(minutes) % 1440;
+      } else if (drag === 'point') {
+        moveSelectedPoint(Math.min(1435, Math.round(minutes / 5) * 5), Math.round(kelvin / 50) * 50);
+        // Show the warmth being picked on the display while dragging.
+        state.previewing = true;
+        state.previewMinutes = state.points[state.selectedPoint].t;
+      } else if (drag === 'fade') {
+        setSelectedFadeStart(Math.round(minutes / 5) * 5);
+      }
       refreshOutput();
     };
+    const endDrag = () => {
+      if (!drag) return;
+      const was = drag;
+      drag = null;
+      if (dragRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(dragRaf);
+      dragRaf = 0;
+      state.previewing = false;
+      state.previewMinutes = null;
+      if (was === 'point' || was === 'fade') curveEdited();
+      else refreshOutput();
+    };
+
     curveWrap.addEventListener('pointerdown', e => {
+      if (e.button !== undefined && e.button !== 0) return;
       stop24hPreview();
-      scrubbing = true;
-      scrubAt(e.clientX);
+      const handle = e.target.closest?.('.curve-pt');
+      if (handle) {
+        e.preventDefault();
+        state.selectedPoint = Number(handle.dataset.index) || 0;
+        handle.focus?.();
+        drag = 'point';
+        refreshOutput();
+        return;
+      }
+      if (e.target.closest?.('.curve-fade')) {
+        e.preventDefault();
+        drag = 'fade';
+        return;
+      }
+      if (!e.target.closest?.('#curve-plot')) return;
+      drag = 'scrub';
+      applyDrag({ x: e.clientX, y: e.clientY });
     });
     window.addEventListener('pointermove', e => {
-      if (!scrubbing) return;
-      pendingClientX = e.clientX;
-      if (typeof requestAnimationFrame === 'function') {
-        if (!scrubRaf) {
-          scrubRaf = requestAnimationFrame(() => {
-            scrubRaf = 0;
-            if (scrubbing) scrubAt(pendingClientX);
-          });
-        }
-      } else {
-        scrubAt(pendingClientX);
+      if (!drag) return;
+      pending = { x: e.clientX, y: e.clientY };
+      if (typeof requestAnimationFrame !== 'function') {
+        applyDrag(pending);
+        return;
+      }
+      if (!dragRaf) {
+        dragRaf = requestAnimationFrame(() => {
+          dragRaf = 0;
+          if (drag && pending) applyDrag(pending);
+        });
       }
     });
-    window.addEventListener('pointerup', () => {
-      if (scrubbing) {
-        scrubbing = false;
-        if (scrubRaf && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(scrubRaf);
-          scrubRaf = 0;
-        }
-        state.previewing = false;
-        state.previewMinutes = null;
-        refreshOutput();
-      }
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+    plot.addEventListener('dblclick', e => {
+      if (e.target.closest?.('.curve-pt, .curve-fade')) return;
+      addPointAt(toCurve(e.clientX, e.clientY).minutes);
     });
+
     curveWrap.addEventListener('keydown', e => {
+      const handle = e.target.closest?.('.curve-pt');
+      if (handle) {
+        state.selectedPoint = Number(handle.dataset.index) || 0;
+        const p = state.points[state.selectedPoint];
+        const big = e.shiftKey;
+        let moved = false;
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          const dir = e.key === 'ArrowRight' ? 1 : -1;
+          let t = p.t;
+          // Step past any point in the way instead of getting stuck on it.
+          for (let tries = 0; tries < 12 && !moved; tries++) {
+            t = wrapDay(t + dir * (big ? 30 : 5));
+            moved = moveSelectedPoint(t);
+          }
+        } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+          moved = moveSelectedPoint(p.t, p.k + (e.key === 'ArrowUp' ? 1 : -1) * (big ? 250 : 50));
+        } else if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          deleteSelectedPoint();
+          $('#curve-handles .curve-pt.selected')?.focus?.();
+          return;
+        } else {
+          return;
+        }
+        e.preventDefault();
+        if (moved) curveEdited();
+        $('#curve-handles .curve-pt.selected')?.focus?.();
+        return;
+      }
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
         stop24hPreview();
@@ -1620,14 +1646,63 @@ function bindEvents() {
         refreshOutput();
       }
     });
-    curveWrap.addEventListener('blur', () => {
-      if (!scrubbing && state.previewing && !previewTimer) {
+    curveWrap.addEventListener('focusout', e => {
+      if (curveWrap.contains(e.relatedTarget)) return;
+      if (!drag && state.previewing && !previewTimer) {
         state.previewing = false;
         state.previewMinutes = null;
         refreshOutput();
       }
     });
   }
+
+  // Point editor
+  on('#pe-prev', 'click', () => {
+    state.selectedPoint = (state.selectedPoint - 1 + state.points.length) % state.points.length;
+    refreshOutput();
+  });
+  on('#pe-next', 'click', () => {
+    state.selectedPoint = (state.selectedPoint + 1) % state.points.length;
+    refreshOutput();
+  });
+  on('#pe-time', 'change', e => {
+    const t = parseTimeInput(e.target.value);
+    if (t === null) return;
+    if (!moveSelectedPoint(t)) toast('Another point is already at that time');
+    curveEdited();
+  });
+  on('#pe-start', 'change', e => {
+    const t = parseTimeInput(e.target.value);
+    if (t === null) return;
+    setSelectedFadeStart(t);
+    curveEdited();
+  });
+  on('#pe-k', 'input', e => {
+    const p = state.points[state.selectedPoint];
+    if (!p) return;
+    p.k = clampNum(Number(e.target.value), 1200, 6500, p.k);
+    curveEdited();
+  });
+  on('#pe-ease', 'click', e => {
+    const btn = e.target.closest('button[data-val]');
+    const p = state.points[state.selectedPoint];
+    if (!btn || !p) return;
+    if (btn.dataset.val === 'instant') {
+      p.fade = 0;
+    } else {
+      p.ease = btn.dataset.val;
+      if (p.fade === 0) p.fade = Math.min(30, gapBefore(state.selectedPoint));
+    }
+    curveEdited();
+  });
+  on('#pe-add', 'click', () => addPointInLargestGap());
+  on('#pe-delete', 'click', () => deleteSelectedPoint());
+  on('#pe-reset', 'click', () => {
+    state.points = makePoints();
+    state.selectedPoint = 0;
+    curveEdited();
+    toast('Curve reset to the starter curve');
+  });
 
   // Outline sidebar clicks & keyboard activation
   const activateSidebarTarget = target => {
@@ -1661,32 +1736,12 @@ function bindEvents() {
   on('#cfg-mode', 'click', e => {
     const btn = e.target.closest('button[data-val]');
     if (!btn) return;
-    state.mode = btn.dataset.val === 'manual' ? 'manual' : 'solar';
+    state.mode = btn.dataset.val === 'manual' ? 'manual' : 'schedule';
     clearPauseAndEnable();
     if (state.effect !== 'normal') applyEffect('normal', false, { refresh: false });
     saveValue('mode', state.mode);
     syncControlsFromState();
     renderSidebar();
-    refreshOutput();
-  });
-  on('#cfg-transition', 'click', e => {
-    const btn = e.target.closest('button[data-val]');
-    if (!btn) return;
-    state.transition = btn.dataset.val;
-    saveValue('transition', state.transition);
-    syncControlsFromState();
-    refreshOutput();
-  });
-  on('#cfg-waketime', 'input', e => {
-    state.wakeTime = Number(e.target.value);
-    saveValue('wakeTime', state.wakeTime);
-    syncControlsFromState();
-    refreshOutput();
-  });
-  on('#cfg-location', 'change', e => {
-    state.location = e.target.value;
-    saveValue('location', state.location);
-    syncControlsFromState();
     refreshOutput();
   });
   on('#cfg-step', 'input', e => {
@@ -1929,7 +1984,7 @@ const boot = (async function boot() {
     checkForUpdates(false);
   }
 
-  // Periodic 30-second solar schedule tick (the desktop app also gets one from Rust)
+  // Periodic 30-second schedule tick (the desktop app also gets one from Rust)
   setInterval(() => {
     if (!state.previewing) refreshOutput();
   }, 30000);

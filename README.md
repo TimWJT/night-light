@@ -1,12 +1,12 @@
 # Night Light
 
-A circadian screen warmer and blue-light filter. It warms your display at sunset and bedtime using hardware gamma ramps (`SetDeviceGammaRamp`), calculates sunrise and sunset offline, and stays out of the way.
+A circadian screen warmer and blue-light filter. It warms your display along a 24-hour curve you draw yourself, using hardware gamma ramps (`SetDeviceGammaRamp`), and stays out of the way.
 
 This app was previously called Flux. It is separate from Windows' built-in Night Light and f.lux, so turn those off (Settings > System > Display for Windows Night Light) to avoid doubling up or fighting over the display gamma ramp.
 
 Source and releases: <https://github.com/TimWJT/night-light>
 
-The UI is plain HTML, CSS and JS (solar calculator, Planckian locus solver, 24-hour interactive timeline). The build also produces `Night Light.html`, a single self-contained file with everything inlined that runs in any browser as a window-only preview; only the Windows desktop app changes the display. Display calculation and scheduling run 100% offline with zero telemetry; your location and schedule never leave the machine. In the desktop app, an optional startup/manual update check queries GitHub Releases (and can be disabled in Settings).
+The UI is plain HTML, CSS and JS (curve editor, Planckian locus solver, 24-hour interactive timeline). The build also produces `Night Light.html`, a single self-contained file with everything inlined that runs in any browser as a window-only preview; only the Windows desktop app changes the display. Display calculation and scheduling run 100% offline with zero telemetry; your schedule never leaves the machine. In the desktop app, an optional startup/manual update check queries GitHub Releases (and can be disabled in Settings).
 
 ## Download
 
@@ -36,9 +36,8 @@ Installers land in `src-tauri/target/release/bundle/`. A local build needs `TAUR
 | | |
 |---|---|
 | **Hardware Gamma LUT** | Writes a 3×256 16-bit lookup table directly to the display controller via Win32 `SetDeviceGammaRamp` (preserving any gentle pre-existing calibration baseline and clamping cleanly when drivers enforce GDI gamma range limits). True blacks stay `(0, 0, 0)` with zero GPU compositor overhead. |
-| **3-Phase Solar Schedule** | Separate **Daytime** (`6500K`), **Sunset** (`3400K`), and **Bedtime** (`2300K`) temperatures that crossfade smoothly around local sunrise, sunset, and your wake time. |
-| **100% Offline Sun Math** | Computes sunrise, solar noon, and sunset locally using NOAA solar position equations — no location tracking or weather API calls. |
-| **Interactive 24h Curve** | Drag across the 24-hour solar graph to scrub any time of day, or press `p` to animate a full 24-hour cycle preview. |
+| **Your Own Curve** | Drag points on the 24-hour graph to set when and how warm the screen gets. Each point has a fade length (drag the diamond or type the start time) and a shape: Smooth, Straight, Slow start, Fast start or Instant. Up to 12 points. |
+| **Preview Any Time** | Click or drag empty space on the graph to preview that time of day, double-click to add a point, or press `p` to play the whole day. |
 | **Lighting Presets** | Sidebar (`o`) with one-click circadian profiles (Recommended, Reduce Eyestrain, Late Night Coding, Working Late, Warm Paper, Cave Painting, Ember Bedtime) and direct Kelvin steps. |
 | **Color Effects** | **Movie Mode** (`4200K` shadow-preserving cinema warmth for 2.5h), **Darkroom Mode** (deep red monochrome LUT for night vision), and **E-Ink Grayscale** (window-only monochrome preview, since Win32 1D gamma LUTs are per-channel). |
 | **Software Dimming** | Smoothly scales display brightness down to 20% alongside color temperature. |
@@ -52,8 +51,8 @@ Installers land in `src-tauri/target/release/bundle/`. A local build needs `TAUR
 |-----|--------|
 | `Space` | Toggle Night Light active / paused |
 | `+` / `-` | Step cooler / warmer (`Ctrl` `+`/`-` works too) |
-| `0` | Return to automatic solar schedule |
-| `p` | Preview 24-hour solar cycle |
+| `0` | Return to your curve |
+| `p` | Play your 24-hour curve |
 | `h` | Pause for 1 hour |
 | `e` | Cycle color effect (Normal / Movie / Darkroom / Grayscale) |
 | `o` | Toggle presets & modes sidebar |
@@ -68,8 +67,8 @@ Installers land in `src-tauri/target/release/bundle/`. A local build needs `TAUR
 ```
 src/index.html       markup + toolbar, with __STARTUP__ / __CSS__ / __JS__ injection points
 src/startup.js       early theme apply, runs before the stylesheet
-src/app.css          design tokens (shared with Markdown Viewer), solar curve, slider cards
-src/main.js          Planckian Kelvin-to-RGB solver, NOAA solar schedule, UI & IPC logic
+src/app.css          design tokens (shared with Markdown Viewer), curve editor, slider cards
+src/main.js          Planckian Kelvin-to-RGB solver, warmth curve, UI & IPC logic
 build.mjs            bundles + inlines everything into dist/ and dist-standalone/Night Light.html
 serve.mjs            dev-only static server
 tests/               node --test suite
@@ -77,7 +76,7 @@ dist/                index.html + startup.js + app.css + app.js (what Tauri bund
 dist-standalone/     Night Light.html — single-file standalone build
 src-tauri/           the native shell
   src/main.rs        Win32 GDI SetDeviceGammaRamp / EnumDisplayDevicesW + exit restoration, tray lifecycle
-  src/schedule.rs    the solar schedule ported from main.js; runs while the window is closed
+  src/schedule.rs    the warmth curve ported from main.js; runs while the window is closed
   src/ticks.rs       30 s schedule / gamma check timers and sleep/unlock/display wake-ups, on the main thread
   src/schedule_parity.rs  test vectors made by tools/gen-parity.mjs from main.js
 tools/measure.ps1    memory / CPU / thread numbers for a build (tray or window open)

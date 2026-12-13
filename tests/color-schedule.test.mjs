@@ -119,66 +119,83 @@ test('buildGammaRamp: constructs 256-entry 16-bit LUT for normal and darkroom mo
   assert.equal(darkroom.b[255], 0);
 });
 
-test('computeSolarTimes & computeScheduleKelvin: transitions across Day, Sunset and Bedtime', () => {
+test('curveAt holds each warmth, then fades into the next point along its shape', () => {
   const ctx = loadEngine();
-  const solar = ctx.computeSolarTimes(new Date('2026-03-21T12:00:00Z'), -33.87, 151.21, 660); // Sydney AEDT, so the test doesn't depend on the machine's timezone
-  assert.ok(solar.sunrise >= 180 && solar.sunrise <= 660);
-  assert.ok(solar.sunset >= 900 && solar.sunset <= 1350);
+  const pts = ctx.normalizePoints([
+    { t: 1200, k: 3500, fade: 60, ease: 'linear' },
+    { t: 420, k: 6500, fade: 30, ease: 'linear' },
+  ]);
+  assert.deepEqual([...pts.map(p => p.t)], [420, 1200]);
+  assert.equal(ctx.curveAt(1000, pts).kelvin, 6500);
+  assert.equal(ctx.curveAt(1140, pts).kelvin, 6500);
+  assert.equal(ctx.curveAt(1170, pts).kelvin, 5000);
+  assert.equal(ctx.curveAt(1170, pts).fading, true);
+  assert.equal(ctx.curveAt(1200, pts).kelvin, 3500);
+  assert.equal(ctx.curveAt(300, pts).kelvin, 3500, 'holds across midnight');
+  assert.equal(ctx.curveAt(405, pts).kelvin, 5000);
 
-  const cfg = {
-    dayK: 6500,
-    sunsetK: 3400,
-    nightK: 2300,
-    wakeTime: 7.0,
-    transition: 'medium',
-  };
+  // Shapes: slow start is behind a straight line halfway, fast start ahead.
+  const shaped = ease => ctx.curveAt(1170, ctx.normalizePoints([pts[0], { ...pts[1], ease }])).kelvin;
+  assert.ok(shaped('easeIn') > 5000);
+  assert.ok(shaped('easeOut') < 5000);
+  assert.equal(shaped('smooth'), 5000);
 
-  const midday = ctx.computeScheduleKelvin(720, { sunrise: 360, sunset: 1140 }, cfg);
-  assert.equal(midday.kelvin, 6500);
-  assert.equal(midday.phase, 'Daytime');
-
-  const evening = ctx.computeScheduleKelvin(1260, { sunrise: 360, sunset: 1140 }, cfg);
-  assert.equal(evening.kelvin, 3400);
-  assert.equal(evening.phase, 'Sunset');
-
-  const lateNight = ctx.computeScheduleKelvin(120, { sunrise: 360, sunset: 1140 }, cfg);
-  assert.equal(lateNight.kelvin, 2300);
-  assert.equal(lateNight.phase, 'Bedtime');
+  // Fade 0 is an instant step.
+  const step = ctx.normalizePoints([{ t: 420, k: 6500, fade: 0 }, { t: 1200, k: 3500, fade: 0 }]);
+  assert.equal(ctx.curveAt(1199, step).kelvin, 6500);
+  assert.equal(ctx.curveAt(1200, step).kelvin, 3500);
 });
 
-test('transition spans match 10m / 20m / 60m labels and crossfade smoothly', () => {
-  const ctx = loadEngine();
-  const solar = { sunrise: 360, sunset: 1140 };
-  const base = { dayK: 6500, sunsetK: 3400, nightK: 2300, wakeTime: 7.0 };
-
-  // Medium (20m): [1130, 1150]. At 1132, already inside transition (<6500K).
-  const medStart = ctx.computeScheduleKelvin(1132, solar, { ...base, transition: 'medium' });
-  assert.ok(medStart.kelvin < 6500 && medStart.kelvin > 3400);
-
-  // Fast (10m): [1135, 1145]. At 1132, still Daytime (6500K).
-  const fastBefore = ctx.computeScheduleKelvin(1132, solar, { ...base, transition: 'fast' });
-  assert.equal(fastBefore.kelvin, 6500);
-
-  // Slow (60m): [1110, 1170]. At 1115, already transitioning (<6500K).
-  const slowStart = ctx.computeScheduleKelvin(1115, solar, { ...base, transition: 'slow' });
-  assert.ok(slowStart.kelvin < 6500 && slowStart.kelvin > 3400);
+test('the 1.3.0 sunset settings become a curve with the same warmths', () => {
+  const ctx = loadEngine({ storage: { 'nightlight.dayK': '6000', 'nightlight.sunsetK': '3000', 'nightlight.nightK': '1900', 'nightlight.wakeTime': '8', 'nightlight.mode': '"solar"' } });
+  const pts = vmGet(ctx, 'state.points');
+  assert.deepEqual(pts.map(p => [p.t, p.k]), [[0, 1900], [480, 6000], [1170, 3000]]);
+  assert.equal(vmGet(ctx, 'state.mode'), 'schedule');
 });
 
-test('resolveCoordinates: auto mode uses standard-time meridian across DST and city presets use city timezone', () => {
+test('adding a point keeps the curve the same until it is dragged; delete keeps at least one', () => {
   const ctx = loadEngine();
-  const jan = new Date('2026-01-15T12:00:00Z');
-  const jul = new Date('2026-07-15T12:00:00Z');
-  const autoJan = ctx.resolveCoordinates('auto', jan);
-  const autoJul = ctx.resolveCoordinates('auto', jul);
-  assert.equal(autoJan.lon, autoJul.lon);
-  assert.equal(autoJan.lat, autoJul.lat);
+  const before = [0, 300, 700, 1000, 1200, 1400].map(m => ctx.curveAt(m).kelvin);
+  ctx.addPointAt(1000);
+  assert.equal(vmGet(ctx, 'state.points.length'), 4);
+  assert.equal(vmGet(ctx, 'state.points[state.selectedPoint].t'), 1000);
+  assert.deepEqual([0, 300, 700, 1000, 1200, 1400].map(m => ctx.curveAt(m).kelvin), before);
+  assert.match(ctx._storage.get('nightlight.points'), /"t":1000/);
 
-  // London preset should compute ~06:00-07:00 sunrise & ~18:00 sunset at equinox regardless of host TZ
-  const london = ctx.resolveCoordinates('51.51,-0.13', new Date('2026-03-21T12:00:00Z'));
-  assert.equal(london.tzOffsetMin, 0);
-  const londonSolar = ctx.computeSolarTimes(new Date('2026-03-21T12:00:00Z'), london.lat, london.lon, london.tzOffsetMin);
-  assert.ok(londonSolar.sunrise >= 330 && londonSolar.sunrise <= 400, `London sunrise ${londonSolar.sunrise}`);
-  assert.ok(londonSolar.sunset >= 1060 && londonSolar.sunset <= 1140, `London sunset ${londonSolar.sunset}`);
+  ctx.moveSelectedPoint(1010, 2000);
+  ctx.curveEdited();
+  assert.equal(ctx.curveAt(1010).kelvin, 2000);
+
+  for (let i = 0; i < 6; i++) ctx.deleteSelectedPoint();
+  assert.equal(vmGet(ctx, 'state.points.length'), 1);
+  assert.equal(ctx.curveAt(123).kelvin, vmGet(ctx, 'state.points[0].k'));
+});
+
+test('a point cannot be moved onto another point, and the fade handle clamps to the gap', () => {
+  const ctx = loadEngine();
+  vm.runInContext('state.selectedPoint = 1;', ctx); // 19:30
+  assert.equal(ctx.moveSelectedPoint(420), false);
+  assert.equal(ctx.moveSelectedPoint(1180), true);
+  ctx.setSelectedFadeStart(1100);
+  assert.equal(vmGet(ctx, 'state.points[1].fade'), 80);
+  ctx.setSelectedFadeStart(1185); // dragged just past the point: no fade
+  assert.equal(vmGet(ctx, 'state.points[1].fade'), 0);
+  ctx.setSelectedFadeStart(100); // before the previous point: the whole gap
+  assert.equal(vmGet(ctx, 'state.points[1].fade'), 720, 'capped at 12 hours');
+});
+
+test('presets keep your times and only swap the warmths', () => {
+  const ctx = loadEngine();
+  ctx.selectPreset('coding', false);
+  assert.deepEqual(vmGet(ctx, 'state.points').map(p => [p.t, p.k]), [[420, 6000], [1170, 3000], [1380, 1900]]);
+});
+
+test('pause until morning ends when the curve next reaches its daytime warmth', () => {
+  const ctx = loadEngine();
+  const evening = new Date(2026, 11, 12, 22, 0);
+  const t = ctx.nextMorning(evening);
+  assert.equal(t.getDate(), 13);
+  assert.equal(t.getHours() * 60 + t.getMinutes(), 420);
 });
 
 test('resetSettings syncs keepOnClose=false to native backend and clears movie/pause timers', async () => {
@@ -210,9 +227,9 @@ test('sliders and stepKelvin persist pause cancellation and manualK', () => {
     },
   });
   ctx.bindEvents();
-  const dayListeners = ctx._listeners.get('slider-day:input');
-  assert.ok(dayListeners && dayListeners.length > 0);
-  dayListeners[0]({ target: { value: '2700' } });
+  const listeners = ctx._listeners.get('slider-manual:input');
+  assert.ok(listeners && listeners.length > 0);
+  listeners[0]({ target: { value: '2700' } });
 
   assert.equal(ctx._storage.get('nightlight.manualK'), '2700');
   assert.equal(ctx._storage.get('nightlight.pauseUntil'), '0');
@@ -313,27 +330,6 @@ test('paused readout is neutral even with Darkroom selected', () => {
   assert.equal(ctx._elements.get('channel-rgb').textContent, 'R 1.000 · G 1.000 · B 1.000');
 });
 
-test('bedtime after midnight (wake 08:00-11:00) stays 8 hours before wake', () => {
-  const ctx = loadEngine();
-  const solar = { sunrise: 390, sunset: 1140 };
-  const cfg = { dayK: 6500, sunsetK: 3400, nightK: 2300, transition: 'medium' };
-  for (const [wake, bed] of [[7, 1380], [8, 0], [9, 60], [11, 180]]) {
-    const r = ctx.computeScheduleKelvin(720, solar, { ...cfg, wakeTime: wake });
-    assert.equal(r.bedtime, bed, `wake ${wake}`);
-  }
-  const w9 = { ...cfg, wakeTime: 9 };
-  // 23:30 is still the sunset phase, 02:00 is past bedtime, 06:00 still night.
-  assert.equal(ctx.computeScheduleKelvin(1410, solar, w9).kelvin, 3400);
-  assert.equal(ctx.computeScheduleKelvin(120, solar, w9).kelvin, 2300);
-  assert.equal(ctx.computeScheduleKelvin(360, solar, w9).kelvin, 2300);
-  // Bedtime crossfade straddles midnight smoothly.
-  const mid = ctx.computeScheduleKelvin(60, solar, w9).kelvin;
-  assert.ok(mid < 3400 && mid > 2300);
-  // An early wake time still falls back to an evening bedtime after sunset.
-  const w4 = ctx.computeScheduleKelvin(720, { sunrise: 300, sunset: 1260 }, { ...cfg, wakeTime: 4 });
-  assert.equal(w4.bedtime, 1260 + 20 + 60);
-});
-
 test('reverting to the applied color while another write is in flight is not dropped', async () => {
   const calls = [];
   let release;
@@ -362,22 +358,12 @@ test('stopping the 24h preview clears its timer so the curve blur exit works aga
   assert.equal(vmGet(ctx, 'previewTimer'), 0);
 });
 
-test('stepKelvin uses unpaused slot kelvin, clamps day toast to 1900K, and exits Movie/Darkroom', () => {
-  const ctx = loadEngine({
-    storage: {
-      'nightlight.mode': '"solar"',
-      'nightlight.dayK': '1900',
-      'nightlight.sunsetK': '3400',
-      'nightlight.nightK': '2300',
-      'nightlight.enabled': 'false',
-      'nightlight.effect': '"darkroom"',
-    },
-  });
-  const slot = ctx.evaluateCurrentOutput().activeSlot;
-  const before = slot === 'day' ? 1900 : slot === 'sunset' ? 3400 : 2300;
+test('stepKelvin on the curve changes the warmth in effect now and exits Movie/Darkroom', () => {
+  const ctx = loadEngine({ storage: { 'nightlight.enabled': 'false', 'nightlight.effect': '"darkroom"' } });
+  const before = ctx.curveAt(ctx.currentMinutes()).kelvin;
   ctx.stepKelvin(-1);
-  const expected = slot === 'day' ? 1900 : before - 200;
-  assert.equal(ctx._elements.get('toast').textContent, `${expected}K`);
+  const after = ctx.curveAt(ctx.currentMinutes()).kelvin;
+  assert.ok(after < before || before <= 1200, `${before} -> ${after}`);
   assert.equal(ctx._storage.get('nightlight.effect'), '"normal"');
   assert.equal(ctx._storage.get('nightlight.enabled'), 'true');
 });
@@ -399,27 +385,19 @@ test('timed pauses enable schedule for automatic resume and pauseUntilSunrise to
   assert.equal(ctx._storage.get('nightlight.pauseMode'), 'null');
 });
 
-test('manual mode Daytime slider edits manualK (down to 1200K) without mutating dayK', () => {
-  const ctx = loadEngine({
-    storage: {
-      'nightlight.mode': '"manual"',
-      'nightlight.dayK': '6500',
-      'nightlight.manualK': '1500',
-    },
-  });
+test('manual warmth slider switches to Manual and goes down to 1200K without touching the curve', () => {
+  const ctx = loadEngine({ storage: { 'nightlight.manualK': '1500' } });
+  const curve = JSON.stringify(vmGet(ctx, 'state.points'));
   ctx.bindEvents();
   ctx.syncControlsFromState();
-  const sDay = ctx._elements.get('slider-day');
-  assert.equal(sDay.min, '1200');
-  assert.equal(sDay.value, '1500');
-
-  ctx._listeners.get('slider-day:input')[0]({ target: { value: '1200' } });
+  assert.equal(ctx._elements.get('slider-manual').value, '1500');
+  ctx._listeners.get('slider-manual:input')[0]({ target: { value: '1200' } });
   assert.equal(ctx._storage.get('nightlight.manualK'), '1200');
-  assert.equal(ctx._storage.get('nightlight.dayK'), '6500');
-  assert.equal(vmGet(ctx, 'state.dayK'), 6500);
+  assert.equal(ctx._storage.get('nightlight.mode'), '"manual"');
+  assert.equal(JSON.stringify(vmGet(ctx, 'state.points')), curve);
 });
 
-test('24h preview in Darkroom mode previews solar spectrum rather than locking to red', () => {
+test('24h preview in Darkroom mode previews the curve rather than locking to red', () => {
   const ctx = loadEngine({ storage: { 'nightlight.effect': '"darkroom"' } });
   ctx.start24hPreview();
   vm.runInContext('state.previewMinutes = 720; refreshOutput();', ctx);
@@ -429,17 +407,19 @@ test('24h preview in Darkroom mode previews solar spectrum rather than locking t
 });
 
 test('switching to Manual mode rounds mid-fade kelvin to nearest 50K step', () => {
-  const ctx = loadEngine({ storage: { 'nightlight.mode': '"solar"' } });
+  const ctx = loadEngine();
   ctx.bindEvents();
   // Simulate a fractional mid-fade kelvin returned by evaluateCurrentOutput
   vm.runInContext('const origEval = evaluateCurrentOutput; evaluateCurrentOutput = () => ({ ...origEval(), kelvin: 4123.7 });', ctx);
   ctx._listeners.get('mode-manual:click')[0]();
   assert.equal(ctx._storage.get('nightlight.manualK'), '4100');
-  assert.equal(ctx._elements.get('slider-day').value, '4100');
+  assert.equal(ctx._elements.get('slider-manual').value, '4100');
 });
 
 function vmGet(ctx, name) {
-  return vm.runInContext(name, ctx);
+  const v = vm.runInContext(name, ctx);
+  // Objects from the vm realm fail deepStrictEqual on prototype alone.
+  return v && typeof v === 'object' ? JSON.parse(JSON.stringify(v)) : v;
 }
 
 // Same numbers as PARITY_KELVIN and the LUT cases in src-tauri/src/main.rs
@@ -522,7 +502,7 @@ test('togglePower resumes in a single click when paused for 1h or until sunrise'
   assert.equal(ctx.evaluateCurrentOutput().isPaused, false);
 });
 
-test('temperature sliders exit Movie/Darkroom mode and brightness slider clears pause', () => {
+test('the point warmth slider exits Movie/Darkroom mode and brightness slider clears pause', () => {
   const ctx = loadEngine({
     storage: {
       'nightlight.effect': '"movie"',
@@ -531,9 +511,9 @@ test('temperature sliders exit Movie/Darkroom mode and brightness slider clears 
     },
   });
   ctx.bindEvents();
-  ctx._listeners.get('slider-sunset:input')[0]({ target: { value: '3000' } });
+  ctx._listeners.get('pe-k:input')[0]({ target: { value: '3000' } });
   assert.equal(ctx._storage.get('nightlight.effect'), '"normal"');
-  assert.equal(ctx._storage.get('nightlight.sunsetK'), '3000');
+  assert.match(ctx._storage.get('nightlight.points'), /"k":3000/);
   assert.equal(ctx._storage.get('nightlight.enabled'), 'true');
 
   ctx.togglePower(false);

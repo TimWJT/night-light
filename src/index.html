@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Night Light</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%23ea580c'/%3E%3Ccircle cx='50' cy='46' r='16' fill='white'/%3E%3Cpath fill='none' stroke='white' stroke-width='5.5' stroke-linecap='round' d='M50 18v5M50 69v5M22 46h5M73 46h5M30.2 26.2l3.6 3.6M66.2 62.2l3.6 3.6M69.8 26.2l-3.6 3.6M33.8 62.2l-3.6 3.6'/%3E%3Cpath fill='none' stroke='white' stroke-width='6' stroke-linecap='round' d='M18 76c10-6 22-6 32 0s22 6 32 0'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Ccircle cx='256' cy='256' r='246' fill='%231e2235'/%3E%3Cpath fill='%23f59e0b' d='M236 133.5A134 134 0 1 0 388.5 286A108 108 0 0 1 236 133.5Z'/%3E%3C/svg%3E">
 <script>/*__STARTUP__*/</script>
 <style>/*__CSS__*/</style>
 </head>
@@ -38,7 +38,7 @@
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
   </button>
 
-  <button class="btn" id="btn-preview" title="Preview 24-hour solar cycle (p)" aria-pressed="false">
+  <button class="btn" id="btn-preview" title="Play your 24-hour curve (p)" aria-pressed="false">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
   </button>
 
@@ -88,116 +88,136 @@
                   <span id="phase-name">Sunset</span>
                 </div>
                 <h1 id="hero-kelvin">3400K <span id="hero-desc">Warm White / Halogen</span></h1>
-                <p class="hero-sub" id="hero-sub">Solar schedule &middot; Wake in 8h</p>
+                <p class="hero-sub" id="hero-sub">Your curve</p>
               </div>
               <div class="hero-meta">
                 <div class="stat-pill">
-                  <span class="stat-label">Sunrise</span>
-                  <strong id="stat-sunrise">06:18</strong>
+                  <span class="stat-label">Next change</span>
+                  <strong id="stat-next-time">18:30</strong>
                 </div>
                 <div class="stat-pill">
-                  <span class="stat-label">Sunset</span>
-                  <strong id="stat-sunset">19:42</strong>
+                  <span class="stat-label">Heading to</span>
+                  <strong id="stat-next-k">3400K</strong>
                 </div>
                 <div class="stat-pill">
-                  <span class="stat-label">Bedtime</span>
-                  <strong id="stat-bedtime">23:00</strong>
+                  <span class="stat-label">Curve</span>
+                  <strong id="stat-next-shape">Smooth</strong>
                 </div>
               </div>
             </div>
 
-            <!-- Interactive 24-Hour Solar & Circadian Curve -->
-            <div class="curve-wrap" id="curve-container" tabindex="0" role="slider" aria-label="24-hour solar schedule preview timeline" aria-valuemin="0" aria-valuemax="1440" aria-valuenow="720" title="Click, drag, or use Left/Right arrows to preview any time of day">
-              <svg id="solar-svg" viewBox="0 0 640 168" preserveAspectRatio="none" aria-label="24-hour color temperature curve">
-                <defs>
-                  <linearGradient id="curve-grad" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
-                    <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
-                  </linearGradient>
-                </defs>
-                <!-- Grid lines -->
-                <g class="curve-grid">
-                  <line x1="0" y1="24" x2="640" y2="24"/>
-                  <line x1="0" y1="78" x2="640" y2="78"/>
-                  <line x1="0" y1="132" x2="640" y2="132"/>
-                  <line id="grid-sunrise" x1="160" y1="0" x2="160" y2="146" stroke-dasharray="3 3"/>
-                  <line id="grid-sunset" x1="480" y1="0" x2="480" y2="146" stroke-dasharray="3 3"/>
-                </g>
-                <!-- Shaded area under curve -->
-                <path id="curve-area" d="" fill="url(#curve-grad)"/>
-                <!-- Main Kelvin curve -->
-                <path id="curve-line" d="" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-                <!-- Current time vertical marker & sun/moon handle -->
-                <line id="curve-cursor" x1="320" y1="8" x2="320" y2="146" stroke="var(--fg)" stroke-width="1.5" stroke-dasharray="2 2"/>
-                <circle id="curve-dot" cx="320" cy="60" r="6" fill="var(--accent)" stroke="var(--surface)" stroke-width="2"/>
-                <!-- Axis labels -->
-                <g class="curve-labels">
-                  <text x="10" y="162">00:00</text>
-                  <text x="160" y="162" text-anchor="middle">06:00</text>
-                  <text x="320" y="162" text-anchor="middle">12:00</text>
-                  <text x="480" y="162" text-anchor="middle">18:00</text>
-                  <text x="630" y="162" text-anchor="end">24:00</text>
-                  <text x="8" y="20" class="temp-axis">6500K</text>
-                  <text x="8" y="74" class="temp-axis">4000K</text>
-                  <text x="8" y="128" class="temp-axis">1900K</text>
-                </g>
-              </svg>
+            <!-- Your 24-hour warmth curve: drag the dots to shape it -->
+            <div class="curve-wrap" id="curve-container" role="group" aria-label="Your 24-hour warmth curve" title="Drag a dot to move it. Double-click the line to add a dot. Click empty space to preview that time">
+              <div class="curve-plot" id="curve-plot">
+                <svg id="solar-svg" viewBox="0 0 640 168" preserveAspectRatio="none" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="curve-grad" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
+                      <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
+                    </linearGradient>
+                  </defs>
+                  <g class="curve-grid">
+                    <line x1="0" y1="18" x2="640" y2="18"/>
+                    <line x1="0" y1="78" x2="640" y2="78"/>
+                    <line x1="0" y1="138" x2="640" y2="138"/>
+                    <line x1="160" y1="0" x2="160" y2="146" stroke-dasharray="3 3"/>
+                    <line x1="320" y1="0" x2="320" y2="146" stroke-dasharray="3 3"/>
+                    <line x1="480" y1="0" x2="480" y2="146" stroke-dasharray="3 3"/>
+                  </g>
+                  <path id="curve-area" d="" fill="url(#curve-grad)"/>
+                  <path id="curve-line" d="" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+                  <path id="curve-sel" d="" fill="none" stroke="var(--fg-strong)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+                  <line id="curve-cursor" x1="320" y1="8" x2="320" y2="146" stroke="var(--fg)" stroke-width="1.5" stroke-dasharray="2 2" vector-effect="non-scaling-stroke"/>
+                  <g class="curve-labels">
+                    <text x="10" y="162">00:00</text>
+                    <text x="160" y="162" text-anchor="middle">06:00</text>
+                    <text x="320" y="162" text-anchor="middle">12:00</text>
+                    <text x="480" y="162" text-anchor="middle">18:00</text>
+                    <text x="630" y="162" text-anchor="end">24:00</text>
+                    <text x="8" y="14" class="temp-axis">6500K</text>
+                    <text x="8" y="74" class="temp-axis">3850K</text>
+                    <text x="8" y="134" class="temp-axis">1200K</text>
+                  </g>
+                </svg>
+                <div id="curve-handles"></div>
+              </div>
               <div class="curve-footer">
-                <span id="curve-time-label">Local time: <b>02:15</b></span>
-                <span id="curve-hint">Drag across timeline to scrub &middot; Press <kbd>p</kbd> for 24h preview</span>
+                <span id="curve-time-label">Now: <b>02:15</b></span>
+                <span id="curve-hint">Drag a dot to move it &middot; Double-click the line to add one &middot; Press <kbd>p</kbd> to play 24h</span>
+              </div>
+            </div>
+
+            <!-- The selected point -->
+            <div class="point-editor" id="point-editor" aria-label="Selected point">
+              <div class="pe-head">
+                <button type="button" class="btn" id="pe-prev" title="Select the previous point" aria-label="Previous point">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+                </button>
+                <div class="pe-heading">
+                  <span class="swatch" id="pe-swatch"></span>
+                  <b id="pe-title">Point 1 of 3</b>
+                  <span id="pe-summary"></span>
+                </div>
+                <button type="button" class="btn" id="pe-next" title="Select the next point" aria-label="Next point">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+                </button>
+              </div>
+
+              <div class="pe-grid">
+                <label class="pe-field" for="pe-start">Start fading at <input type="time" id="pe-start" step="300"></label>
+                <label class="pe-field" for="pe-time">Reach the warmth at <input type="time" id="pe-time" step="300"></label>
+              </div>
+
+              <div class="pe-warmth">
+                <div class="slider-head">
+                  <label for="pe-k">Warmth</label>
+                  <div class="slider-readout"><b id="pe-k-val">3400K</b><span id="pe-k-desc">Warm</span></div>
+                </div>
+                <input type="range" id="pe-k" class="temp-range" min="1200" max="6500" step="50" value="3400">
+              </div>
+
+              <span class="pe-label">How it fades</span>
+              <div class="seg pe-shapes" id="pe-ease" role="radiogroup" aria-label="How it fades">
+                <button type="button" data-val="smooth" role="radio" aria-checked="true" title="Eases in and out">
+                  <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3C20 3 20 17 38 17"/></svg>Smooth</button>
+                <button type="button" data-val="linear" role="radio" aria-checked="false" title="Same speed the whole way">
+                  <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3 38 17"/></svg>Straight</button>
+                <button type="button" data-val="easeIn" role="radio" aria-checked="false" title="Gentle at first, quicker at the end">
+                  <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3C26 3 34 9 38 17"/></svg>Slow start</button>
+                <button type="button" data-val="easeOut" role="radio" aria-checked="false" title="Most of the change happens early">
+                  <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3C6 11 14 17 38 17"/></svg>Fast start</button>
+                <button type="button" data-val="instant" role="radio" aria-checked="false" title="Jumps straight to the new warmth">
+                  <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3H20V17H38"/></svg>Instant</button>
+              </div>
+
+              <div class="pe-actions">
+                <button type="button" class="btn primary" id="pe-add">Add point</button>
+                <button type="button" class="btn" id="pe-delete">Delete this point</button>
+                <span class="spacer"></span>
+                <button type="button" class="btn" id="pe-reset">Reset curve</button>
               </div>
             </div>
           </section>
 
-          <!-- Three-Phase Circadian Sliders + Brightness -->
+          <!-- Manual warmth + Brightness -->
           <section class="nl-section">
-            <h2>Lighting Schedule</h2>
-            <p class="section-lead">Adjust your screen warmth for each part of the day. Dragging any slider previews it immediately; in Manual mode, the Daytime slider controls your fixed warmth.</p>
+            <h2>Manual Warmth &amp; Brightness</h2>
+            <p class="section-lead">Moving the warmth slider holds that warmth and stops following your curve. Click &ldquo;Follow My Curve&rdquo; below to go back.</p>
 
             <div class="slider-stack">
-              <div class="slider-card" id="card-day">
+              <div class="slider-card" id="card-manual">
                 <div class="slider-head">
                   <div class="slider-title">
-                    <span class="swatch" id="swatch-day"></span>
-                    <label for="slider-day">Daytime</label>
-                    <span class="phase-tag" id="tag-day">Sunrise &rarr; Sunset</span>
+                    <span class="swatch" id="swatch-manual"></span>
+                    <label for="slider-manual">Manual warmth</label>
+                    <span class="phase-tag">Used in Manual Hold</span>
                   </div>
                   <div class="slider-readout">
-                    <b id="val-day">6500K</b>
-                    <span id="desc-day">Daylight</span>
+                    <b id="val-manual">3400K</b>
+                    <span id="desc-manual">Halogen</span>
                   </div>
                 </div>
-                <input type="range" id="slider-day" class="temp-range" min="1900" max="6500" step="50" value="6500">
-              </div>
-
-              <div class="slider-card" id="card-sunset">
-                <div class="slider-head">
-                  <div class="slider-title">
-                    <span class="swatch" id="swatch-sunset"></span>
-                    <label for="slider-sunset">Sunset</label>
-                    <span class="phase-tag" id="tag-sunset">Evening wind-down</span>
-                  </div>
-                  <div class="slider-readout">
-                    <b id="val-sunset">3400K</b>
-                    <span id="desc-sunset">Halogen</span>
-                  </div>
-                </div>
-                <input type="range" id="slider-sunset" class="temp-range" min="1200" max="6500" step="50" value="3400">
-              </div>
-
-              <div class="slider-card" id="card-night">
-                <div class="slider-head">
-                  <div class="slider-title">
-                    <span class="swatch" id="swatch-night"></span>
-                    <label for="slider-night">Bedtime</label>
-                    <span class="phase-tag" id="tag-night">Late night before wake</span>
-                  </div>
-                  <div class="slider-readout">
-                    <b id="val-night">2300K</b>
-                    <span id="desc-night">Candlelight</span>
-                  </div>
-                </div>
-                <input type="range" id="slider-night" class="temp-range" min="1200" max="6500" step="50" value="2300">
+                <input type="range" id="slider-manual" class="temp-range" min="1200" max="6500" step="50" value="3400">
               </div>
 
               <div class="slider-card" id="card-brightness">
@@ -222,8 +242,8 @@
             <h2>Quick Modes &amp; Timers</h2>
             <div class="mode-grid">
               <button type="button" class="mode-btn" id="mode-schedule" data-active="true">
-                <strong>Solar Schedule</strong>
-                <span>Follow sunrise, sunset &amp; bedtime automatically</span>
+                <strong>Follow My Curve</strong>
+                <span>Change warmth through the day along the curve above</span>
               </button>
               <button type="button" class="mode-btn" id="mode-manual" data-active="false">
                 <strong>Manual Hold</strong>
@@ -234,8 +254,8 @@
                 <span>Full 6500K color accuracy for photo or design work</span>
               </button>
               <button type="button" class="mode-btn" id="mode-pause-sunrise" data-active="false">
-                <strong>Disable Until Sunrise</strong>
-                <span>Resume automatic schedule tomorrow morning</span>
+                <strong>Disable Until Morning</strong>
+                <span>Back on when your curve reaches its daytime warmth</span>
               </button>
               <button type="button" class="mode-btn" id="mode-movie" data-active="false">
                 <strong>Movie Mode (2.5h)</strong>
@@ -293,41 +313,10 @@
   <div class="field">
     <label>Schedule mode</label>
     <div class="seg" id="cfg-mode" role="radiogroup" aria-label="Schedule mode">
-      <button type="button" data-val="solar" role="radio" aria-checked="true">Solar</button>
+      <button type="button" data-val="schedule" role="radio" aria-checked="true">My curve</button>
       <button type="button" data-val="manual" role="radio" aria-checked="false">Manual</button>
     </div>
-    <small id="cfg-mode-hint">Adjusts automatically at sunrise, sunset and bedtime</small>
-  </div>
-
-  <div class="field">
-    <label>Transition speed</label>
-    <div class="seg" id="cfg-transition" role="radiogroup" aria-label="Transition speed">
-      <button type="button" data-val="fast" role="radio" aria-checked="false">10m</button>
-      <button type="button" data-val="medium" role="radio" aria-checked="true">20m</button>
-      <button type="button" data-val="slow" role="radio" aria-checked="false">60m</button>
-    </div>
-    <small id="cfg-transition-hint">Gradual 20-minute crossfade at sunrise, sunset and bedtime</small>
-  </div>
-
-  <div class="field">
-    <label for="cfg-waketime">Earliest wake time <b id="cfg-waketime-val">07:00</b></label>
-    <input type="range" id="cfg-waketime" min="4" max="11" step="0.5" value="7">
-    <small>Bedtime warmth starts 8 hours before you wake</small>
-  </div>
-
-  <div class="field">
-    <label for="cfg-location">Location preset <b id="cfg-coords-val"></b></label>
-    <select id="cfg-location" class="cfg-select" aria-label="Location preset">
-      <option value="auto">Auto (from system timezone)</option>
-      <option value="-33.87,151.21">Sydney (-33.9°, 151.2°)</option>
-      <option value="-37.81,144.96">Melbourne (-37.8°, 145.0°)</option>
-      <option value="37.77,-122.42">San Francisco (37.8°, -122.4°)</option>
-      <option value="40.71,-74.01">New York (40.7°, -74.0°)</option>
-      <option value="51.51,-0.13">London (51.5°, -0.1°)</option>
-      <option value="35.68,139.65">Tokyo (35.7°, 139.7°)</option>
-      <option value="1.35,103.82">Singapore (1.4°, 103.8°)</option>
-    </select>
-    <small>Calculated 100% offline — no network lookup</small>
+    <small id="cfg-mode-hint">My curve changes warmth through the day; Manual holds one warmth</small>
   </div>
 
   <div class="field">

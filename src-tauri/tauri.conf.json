@@ -52,7 +52,7 @@
       "icons/icon.ico"
     ],
     "shortDescription": "A circadian screen warmer that gets out of the way",
-    "longDescription": "Warms your display at sunset and bedtime using hardware gamma ramps (SetDeviceGammaRamp) and offline solar position calculations.",
+    "longDescription": "Warms your display through the day along a curve you draw, using hardware gamma ramps (SetDeviceGammaRamp).",
     "category": "Utility",
     "copyright": "© 2026 Tim Wang",
     "licenseFile": "../LICENSE",

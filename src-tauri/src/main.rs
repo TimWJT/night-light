@@ -512,6 +512,10 @@ struct Inner {
     reported: Option<(usize, usize, u64)>,
     /// A status change found by `reassert`, waiting to be sent to the UI.
     pending_status: Option<GammaStatusEvent>,
+    /// Displays whose baseline could not be put back by the last restore,
+    /// with the time of the last attempt. `reassert` retries them (backing off
+    /// like `failed`) until they take it, and shutdown tries once more.
+    pending_restore: Vec<(DisplayId, std::time::Instant)>,
 }
 
 impl Inner {
@@ -539,6 +543,27 @@ impl Inner {
         self.installed.retain(|(id, _, _)| is_present(id));
         self.failed.retain(|(id, _)| is_present(id));
         self.limit_hints.retain(|(id, _)| is_present(id));
+        self.pending_restore.retain(|(id, _)| is_present(id));
+    }
+
+    fn settling(&self, now: std::time::Instant) -> bool {
+        matches!(self.settle_until, Some(until) if now < until)
+    }
+
+    /// True if `id` failed recently and is waiting out `FAILED_RETRY_COOLDOWN`.
+    /// A resume or display change gives a display that failed before it one
+    /// fresh attempt; if that fails too, edits back off again (reassert keeps
+    /// retrying on its own timer through the settle window).
+    fn backing_off(&self, id: &DisplayId, now: std::time::Instant) -> bool {
+        let settle_start = self
+            .settle_until
+            .filter(|until| now < *until)
+            .and_then(|until| until.checked_sub(SETTLE_WINDOW));
+        self.failed.iter().any(|(d, at)| {
+            d == id
+                && now.saturating_duration_since(*at) < FAILED_RETRY_COOLDOWN
+                && settle_start.map_or(true, |start| *at > start)
+        })
     }
 }
 
@@ -565,6 +590,7 @@ impl<B: DisplayBackend> GammaController<B> {
                 limit_hints: Vec::new(),
                 reported: None,
                 pending_status: None,
+                pending_restore: Vec::new(),
             }),
             keep_on_exit: AtomicBool::new(false),
         };
@@ -651,11 +677,24 @@ impl<B: DisplayBackend> GammaController<B> {
         let now = std::time::Instant::now();
         inner.prune_disconnected(&displays);
         inner.active_request = Some(req);
-        inner.failed.clear();
+        // New warmth supersedes any restore still waiting for a retry.
+        inner.pending_restore.clear();
         inner.known_displays = displays.iter().map(|d| d.id.clone()).collect();
         for d in &displays {
-            match self.write_display(&mut inner, &d.id, req) {
-                Some(s) if s > 0.0 => {}
+            // A display that rejected everything moments ago would otherwise
+            // run the whole limit search (~40 driver calls) on every slider
+            // step. Until its cooldown ends it gets one plain attempt; a
+            // resume or display change (settle window) lifts the backoff.
+            let backing_off = inner.backing_off(&d.id, now);
+            let strength = if backing_off {
+                self.probe_display(&mut inner, &d.id, req)
+            } else {
+                self.write_display(&mut inner, &d.id, req)
+            };
+            match strength {
+                Some(s) if s > 0.0 => inner.failed.retain(|(id, _)| *id != d.id),
+                // Keep the original failure time so the cooldown still ends.
+                _ if backing_off => inner.installed.retain(|(id, _, _)| *id != d.id),
                 _ => inner.mark_failed(&d.id, now),
             }
         }
@@ -725,6 +764,23 @@ impl<B: DisplayBackend> GammaController<B> {
         Some(strength)
     }
 
+    /// One write of the full request, no limit search: for a display that is
+    /// backing off after rejecting everything.
+    fn probe_display(&self, inner: &mut Inner, id: &DisplayId, req: [f64; 3]) -> Option<f64> {
+        let base = self.baseline_for(inner, id);
+        let target = GammaRamp::scaled(&base, req[0], req[1], req[2]);
+        if !self.backend.set_ramp(id, &target) {
+            return None;
+        }
+        inner.dirty = true;
+        match inner.limit_hints.iter_mut().find(|(d, _)| d == id) {
+            Some(slot) => slot.1 = 1.0,
+            None => inner.limit_hints.push((id.clone(), 1.0)),
+        }
+        inner.set_installed(id, target, 1.0);
+        Some(1.0)
+    }
+
     /// Re-writes any display whose ramp no longer matches what we installed
     /// (Windows resets gamma after sleep, lock, display-mode changes and
     /// driver restarts), and warms displays connected since the last apply.
@@ -737,10 +793,12 @@ impl<B: DisplayBackend> GammaController<B> {
 
     pub fn reassert_at(&self, now: std::time::Instant) -> usize {
         let mut inner = self.lock();
-        let Some(req) = inner.active_request else { return 0 };
         if inner.closing {
             return 0;
         }
+        let Some(req) = inner.active_request else {
+            return self.retry_restores(&mut inner, now);
+        };
         let displays = self.backend.displays();
         if displays.iter().map(|d| &d.id).ne(inner.known_displays.iter()) {
             // A monitor was plugged in, unplugged or swapped: prune stale
@@ -750,10 +808,7 @@ impl<B: DisplayBackend> GammaController<B> {
             inner.known_displays = displays.iter().map(|d| d.id.clone()).collect();
             inner.settle_until = Some(now + SETTLE_WINDOW);
         }
-        let cooldown = match inner.settle_until {
-            Some(until) if now < until => std::time::Duration::ZERO,
-            _ => FAILED_RETRY_COOLDOWN,
-        };
+        let cooldown = if inner.settling(now) { std::time::Duration::ZERO } else { FAILED_RETRY_COOLDOWN };
         let mut written = 0;
         for d in &displays {
             if inner
@@ -811,6 +866,37 @@ impl<B: DisplayBackend> GammaController<B> {
             return Self::stale_result([1.0, 1.0, 1.0]);
         }
         let (total, updated) = self.restore_locked(&mut inner);
+        Self::restore_result(total, updated)
+    }
+
+    /// Writes every display's baseline. Warmth stops at once (no reassert of
+    /// the old request); a display that refuses its baseline is remembered in
+    /// `pending_restore` for `reassert` to retry. `failed` is kept, so a
+    /// display that rejects everything stays backed off across a pause.
+    fn restore_locked(&self, inner: &mut Inner) -> (usize, usize) {
+        let displays = self.backend.displays();
+        let now = std::time::Instant::now();
+        inner.prune_disconnected(&displays);
+        inner.pending_restore.clear();
+        let mut updated = 0;
+        for d in &displays {
+            let base = self.baseline_for(inner, &d.id);
+            if self.backend.set_ramp(&d.id, &base) {
+                updated += 1;
+            } else {
+                inner.pending_restore.push((d.id.clone(), now));
+            }
+        }
+        inner.dirty = !inner.pending_restore.is_empty();
+        inner.active_request = None;
+        inner.installed.clear();
+        inner.known_displays = displays.iter().map(|d| d.id.clone()).collect();
+        inner.reported = Some(Self::status_key(&Self::restore_result(displays.len(), updated)));
+        inner.pending_status = None;
+        (displays.len(), updated)
+    }
+
+    fn restore_result(total: usize, updated: usize) -> GammaApplyResult {
         GammaApplyResult {
             applied: updated > 0,
             stale: false,
@@ -822,23 +908,41 @@ impl<B: DisplayBackend> GammaController<B> {
         }
     }
 
-    fn restore_locked(&self, inner: &mut Inner) -> (usize, usize) {
+    /// While warmth is off: retries baselines a restore could not write, with
+    /// the same backoff as failed warm writes. Reports to the page when the
+    /// number of restored displays changes. Returns how many were written.
+    fn retry_restores(&self, inner: &mut Inner, now: std::time::Instant) -> usize {
+        if inner.pending_restore.is_empty() {
+            return 0;
+        }
         let displays = self.backend.displays();
-        let mut updated = 0;
-        for d in &displays {
-            let base = self.baseline_for(inner, &d.id);
-            if self.backend.set_ramp(&d.id, &base) {
-                updated += 1;
+        if displays.iter().map(|d| &d.id).ne(inner.known_displays.iter()) {
+            inner.prune_disconnected(&displays);
+            inner.known_displays = displays.iter().map(|d| d.id.clone()).collect();
+            inner.settle_until = Some(now + SETTLE_WINDOW);
+        }
+        let cooldown = if inner.settling(now) { std::time::Duration::ZERO } else { FAILED_RETRY_COOLDOWN };
+        let mut written = 0;
+        for (id, at) in std::mem::take(&mut inner.pending_restore) {
+            if now.saturating_duration_since(at) < cooldown {
+                inner.pending_restore.push((id, at));
+                continue;
+            }
+            let base = self.baseline_for(inner, &id);
+            if self.backend.set_ramp(&id, &base) {
+                written += 1;
+            } else {
+                inner.pending_restore.push((id, now));
             }
         }
-        inner.dirty = false;
-        inner.active_request = None;
-        inner.installed.clear();
-        inner.failed.clear();
-        inner.settle_until = None;
-        inner.reported = None;
-        inner.pending_status = None;
-        (displays.len(), updated)
+        inner.dirty = !inner.pending_restore.is_empty();
+        let status = Self::restore_result(displays.len(), displays.len().saturating_sub(inner.pending_restore.len()));
+        let key = Self::status_key(&status);
+        if inner.reported != Some(key) {
+            inner.reported = Some(key);
+            inner.pending_status = Some(GammaStatusEvent { seq: inner.last_seq, result: status });
+        }
+        written
     }
 
     /// Final cleanup: refuses all later writes and, unless the user asked to
@@ -846,7 +950,10 @@ impl<B: DisplayBackend> GammaController<B> {
     pub fn shutdown(&self) {
         let mut inner = self.lock();
         inner.closing = true;
-        if inner.dirty && !self.keep_on_exit.load(Ordering::SeqCst) {
+        // "Keep warmth after quitting" keeps warmth that is on. A pause whose
+        // restore didn't reach every display is finished regardless.
+        let pausing = inner.active_request.is_none();
+        if inner.dirty && (pausing || !self.keep_on_exit.load(Ordering::SeqCst)) {
             self.restore_locked(&mut inner);
         }
     }
@@ -906,6 +1013,35 @@ struct Engine {
     cfg: Mutex<Option<schedule::ScheduleConfig>>,
     last_key: Mutex<Option<String>>,
     path: Option<std::path::PathBuf>,
+    /// What `schedule.json` holds, as far as we know. Its lock is held while
+    /// the file is written, so saves never overlap, and it only changes after
+    /// a successful write, so a failed save is retried by the next push even
+    /// if that push carries the same settings.
+    persisted: Mutex<Option<schedule::ScheduleConfig>>,
+}
+
+/// Writes the newest settings to `schedule.json` (via a temp file and rename)
+/// unless the file already holds them.
+fn persist_schedule(engine: &Engine) -> Result<(), String> {
+    let Some(path) = &engine.path else { return Ok(()) };
+    let mut saved = engine.persisted.lock().unwrap_or_else(|e| e.into_inner());
+    // Read the latest settings under the save lock: if two saves race, the
+    // one that writes last still writes the newest settings.
+    let latest = engine.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(latest) = latest else { return Ok(()) };
+    if saved.as_ref() == Some(&latest) {
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let json = serde_json::to_vec(&latest).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| e.to_string())?;
+    *saved = Some(latest);
+    Ok(())
 }
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
@@ -1081,22 +1217,8 @@ async fn set_schedule(
     ctl.set_keep_on_exit(config.keep_on_close);
     CLOSE_TO_TRAY.store(config.close_to_tray, Ordering::SeqCst);
     if let Some(engine) = ENGINE.get() {
-        let changed = {
-            let mut cur = engine.cfg.lock().unwrap_or_else(|e| e.into_inner());
-            let changed = cur.as_ref() != Some(&config);
-            *cur = Some(config.clone());
-            changed
-        };
-        if let (true, Some(path)) = (changed, &engine.path) {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let json = serde_json::to_vec(&config).map_err(|e| e.to_string())?;
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, json)
-                .and_then(|_| std::fs::rename(&tmp, path))
-                .map_err(|e| e.to_string())?;
-        }
+        *engine.cfg.lock().unwrap_or_else(|e| e.into_inner()) = Some(config);
+        persist_schedule(engine)?;
     }
     if DESTROY_AFTER_PUSH.swap(false, Ordering::SeqCst) {
         if let Some(window) = app.get_webview_window("main") {
@@ -1237,6 +1359,7 @@ fn main() {
             }
             let have_saved = saved.is_some();
             let _ = ENGINE.set(Engine {
+                persisted: Mutex::new(saved.clone()),
                 cfg: Mutex::new(saved),
                 last_key: Mutex::new(None),
                 path,
@@ -1851,6 +1974,155 @@ mod tests {
         // Restoring must put `new_cal` back, not `old_cal`.
         ctl.restore(2);
         assert_eq!(*ctl.backend.d2_ramp.lock().unwrap(), new_cal);
+    }
+
+    #[test]
+    fn partial_restore_is_retried_until_every_display_is_back() {
+        let ctl = GammaController::new(SwitchBackend::new([true, true, true]));
+        ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+        // D2 refuses its baseline once.
+        ctl.backend.allow[1].store(false, Ordering::SeqCst);
+        let res = ctl.restore(2);
+        assert_eq!((res.displays_total, res.displays_updated), (2, 1), "partial restore is reported");
+        assert!(ctl.lock().dirty, "a display still shows warmth");
+        assert!(ctl.lock().active_request.is_none(), "warmth is not re-asserted while paused");
+
+        let t0 = std::time::Instant::now();
+        let d1 = ctl.backend.attempts(1);
+        let d2 = ctl.backend.attempts(2);
+        assert_eq!(ctl.reassert_at(t0 + std::time::Duration::from_secs(5)), 0);
+        assert_eq!(ctl.backend.attempts(2), d2, "backs off inside the cooldown");
+        assert_eq!(ctl.backend.attempts(1), d1, "the restored display is left alone");
+
+        ctl.backend.allow[1].store(true, Ordering::SeqCst);
+        assert_eq!(ctl.reassert_at(t0 + FAILED_RETRY_COOLDOWN + std::time::Duration::from_secs(1)), 1);
+        let ev = ctl.take_status_change().expect("full restore is reported");
+        assert_eq!((ev.result.displays_total, ev.result.displays_updated), (2, 2));
+        assert!(!ctl.lock().dirty);
+
+        // Nothing left to do: later ticks and shutdown write nothing.
+        let after = ctl.backend.attempts(2);
+        ctl.reassert_at(t0 + FAILED_RETRY_COOLDOWN * 3);
+        ctl.shutdown();
+        assert_eq!(ctl.backend.attempts(2), after);
+    }
+
+    #[test]
+    fn failed_restore_gets_a_final_attempt_on_exit() {
+        let ctl = GammaController::new(SwitchBackend::new([true, true, true]));
+        ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+        ctl.backend.allow[0].store(false, Ordering::SeqCst);
+        ctl.backend.allow[1].store(false, Ordering::SeqCst);
+        let res = ctl.restore(2);
+        assert!(!res.applied && res.displays_updated == 0);
+        ctl.backend.allow[0].store(true, Ordering::SeqCst);
+        ctl.backend.allow[1].store(true, Ordering::SeqCst);
+        let (d1, d2) = (ctl.backend.attempts(1), ctl.backend.attempts(2));
+        ctl.shutdown();
+        assert_eq!((ctl.backend.attempts(1), ctl.backend.attempts(2)), (d1 + 1, d2 + 1));
+        assert!(!ctl.lock().dirty);
+    }
+
+    #[test]
+    fn new_warmth_supersedes_a_pending_restore() {
+        let ctl = GammaController::new(SwitchBackend::new([true, true, true]));
+        ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+        ctl.backend.allow[1].store(false, Ordering::SeqCst);
+        ctl.restore(2);
+        assert_eq!(ctl.lock().pending_restore.len(), 1);
+        ctl.backend.allow[1].store(true, Ordering::SeqCst);
+        let res = ctl.apply(3, kelvin_to_rgb(3000), 100.0);
+        assert_eq!(res.displays_updated, 2);
+        assert!(ctl.lock().pending_restore.is_empty(), "the restore is no longer wanted");
+    }
+
+    #[test]
+    fn a_display_that_rejects_everything_is_not_searched_on_every_edit() {
+        let ctl = GammaController::new(SwitchBackend::new([true, false, true]));
+        ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+        let first = ctl.backend.attempts(2);
+        assert!(first > 1, "the first failure runs the full search");
+
+        // A slider sweep: ten new targets inside the cooldown.
+        for (i, k) in (2400..3400).step_by(100).enumerate() {
+            let res = ctl.apply(2 + i as u64, kelvin_to_rgb(k), 100.0);
+            assert_eq!(res.displays_updated, 1);
+        }
+        assert_eq!(ctl.backend.attempts(2), first + 10, "one attempt per edit while backing off");
+
+        // It recovers as soon as it accepts the plain request again.
+        ctl.backend.allow[1].store(true, Ordering::SeqCst);
+        let res = ctl.apply(20, kelvin_to_rgb(3500), 100.0);
+        assert_eq!((res.displays_updated, res.strength), (2, 1.0));
+        assert!(ctl.lock().failed.is_empty());
+    }
+
+    #[test]
+    fn resume_lifts_the_backoff_so_a_failed_display_gets_a_full_search() {
+        let ctl = GammaController::new(SwitchBackend::new([true, false, true]));
+        ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+        let before = ctl.backend.attempts(2);
+        ctl.note_resume(std::time::Instant::now());
+        ctl.apply(2, kelvin_to_rgb(2400), 100.0);
+        let after_resume = ctl.backend.attempts(2);
+        assert!(after_resume > before + 1, "one full search after resume");
+        // Still failing: later edits in the settle window back off again.
+        for (i, k) in (2500..3500).step_by(100).enumerate() {
+            ctl.apply(3 + i as u64, kelvin_to_rgb(k), 100.0);
+        }
+        assert_eq!(ctl.backend.attempts(2), after_resume + 10);
+    }
+
+    #[test]
+    fn keep_on_quit_still_finishes_a_pause_on_exit() {
+        let ctl = GammaController::new(SwitchBackend::new([true, true, true]));
+        ctl.set_keep_on_exit(true);
+        ctl.apply(1, kelvin_to_rgb(2300), 100.0);
+        ctl.backend.allow[1].store(false, Ordering::SeqCst);
+        ctl.restore(2);
+        ctl.backend.allow[1].store(true, Ordering::SeqCst);
+        let d2 = ctl.backend.attempts(2);
+        ctl.shutdown();
+        assert_eq!(ctl.backend.attempts(2), d2 + 1, "the pause is completed");
+        assert!(!ctl.lock().dirty);
+
+        // With warmth on, keep-on-quit still leaves it alone.
+        let warm = GammaController::new(SwitchBackend::new([true, true, true]));
+        warm.set_keep_on_exit(true);
+        warm.apply(1, kelvin_to_rgb(2300), 100.0);
+        let before = (warm.backend.attempts(1), warm.backend.attempts(2));
+        warm.shutdown();
+        assert_eq!((warm.backend.attempts(1), warm.backend.attempts(2)), before);
+    }
+
+    #[test]
+    fn a_failed_schedule_save_is_retried_with_the_same_settings() {
+        let dir = std::env::temp_dir().join(format!("night-light-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file where the folder should be makes the first save fail.
+        let blocker = dir.join("cfg");
+        std::fs::write(&blocker, b"").unwrap();
+        let path = blocker.join("schedule.json");
+        let cfg = schedule::ScheduleConfig { brightness: 80.0, ..Default::default() };
+        let engine = Engine {
+            cfg: Mutex::new(Some(cfg.clone())),
+            last_key: Mutex::new(None),
+            path: Some(path.clone()),
+            persisted: Mutex::new(None),
+        };
+        assert!(persist_schedule(&engine).is_err());
+        assert!(engine.persisted.lock().unwrap().is_none(), "a failed save is not recorded as saved");
+
+        std::fs::remove_file(&blocker).unwrap();
+        persist_schedule(&engine).expect("the identical retry saves");
+        let back: schedule::ScheduleConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back.brightness, 80.0);
+        // Saved settings are not written again.
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        persist_schedule(&engine).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

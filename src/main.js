@@ -437,10 +437,13 @@ async function syncKeepOnClose(keep) {
 }
 
 function applyEffect(effectId, announce = true, { preserveTimer = false, refresh = true } = {}) {
-  const valid = ['normal', 'movie', 'darkroom', 'grayscale'].includes(effectId) ? effectId : 'normal';
+  let valid = ['normal', 'movie', 'darkroom', 'grayscale'].includes(effectId) ? effectId : 'normal';
+  // Restoring saved state (preserveTimer) never starts a new movie: a timer
+  // that ran out while the window was closed ends Movie Mode instead.
+  if (valid === 'movie' && preserveTimer && !(state.movieUntil > Date.now())) valid = 'normal';
   state.effect = valid;
   if (valid === 'movie') {
-    if (!preserveTimer || state.movieUntil <= Date.now()) {
+    if (!preserveTimer) {
       state.movieUntil = Date.now() + 2.5 * 3600 * 1000;
       saveValue('movieUntil', state.movieUntil);
     }
@@ -539,7 +542,17 @@ function stepKelvin(direction) {
   toast(`${appliedK}K`);
 }
 
+/** Before an explicit power or pause action: drop a drag in progress (it would
+ * otherwise commit on release and undo the pause), end any preview, and stop
+ * holding the schedule for a slider so the action is saved at once. */
+function endEditingForAction() {
+  cancelCurveDrag();
+  stop24hPreview();
+  releaseScheduleHold(false);
+}
+
 function togglePower(force) {
+  endEditingForAction();
   const currentlyPaused = !state.enabled || (state.pauseUntil > Date.now());
   const next = typeof force === 'boolean' ? force : currentlyPaused;
   state.enabled = next;
@@ -557,6 +570,7 @@ function togglePower(force) {
 }
 
 function pauseForOneHour() {
+  endEditingForAction();
   if (state.pauseMode === '1h' && state.pauseUntil > Date.now()) {
     clearPauseAndEnable();
     refreshOutput();
@@ -582,14 +596,21 @@ function nextMorning(now = new Date(), points = state.points) {
   const n = points.length;
   const rises = points.filter((p, i) => p.k === hi && points[(i - 1 + n) % n].k < hi).map(p => p.t);
   const times = rises.length ? rises : [420];
-  const nowMin = now.getHours() * 60 + now.getMinutes();
-  const ahead = Math.min(...times.map(t => wrapDay(t - nowMin) || 1440));
-  const target = new Date(now.getTime() + ahead * 60000);
-  target.setSeconds(0, 0);
-  return target;
+  // Built as local clock times (not "now + minutes"), so a daylight-saving
+  // change overnight still lands on the curve's morning time.
+  let best = null;
+  for (const day of [0, 1, 2]) {
+    for (const t of times) {
+      const c = new Date(now.getFullYear(), now.getMonth(), now.getDate() + day, Math.floor(t / 60), t % 60, 0, 0);
+      if (c.getTime() > now.getTime() && (!best || c < best)) best = c;
+    }
+    if (best) break;
+  }
+  return best;
 }
 
 function pauseUntilSunrise() {
+  endEditingForAction();
   if (state.pauseMode === 'sunrise' && state.pauseUntil > Date.now()) {
     clearPauseAndEnable();
     refreshOutput();
@@ -678,6 +699,18 @@ let activeGammaKey = '';
 // Seq and key of the request behind state.hardwareResult, so a late
 // `gamma-status` event from the native reassert loop can't overwrite a newer result.
 let hardwareSeq = 0;
+// Seq of the newest command sent to the native side, answered or not. A
+// status event older than it describes a screen that command is changing.
+let dispatchedSeq = 0;
+
+/**
+ * Identifies a hardware request. Pause (restore) and "apply 6500K at 100%"
+ * look the same on screen but are different commands: only an apply keeps
+ * the native side re-asserting the ramp, so they must never share a key.
+ */
+function gammaKey(isPaused, kelvin, brightness, effect) {
+  return isPaused ? 'restore' : `apply:${kelvin}:${brightness}:${effect}`;
+}
 let hardwareKey = '';
 
 function formatDriverStatus() {
@@ -738,6 +771,10 @@ async function drainGammaQueue() {
       pendingGammaReq = null;
       if (req.key === lastAppliedKey) continue;
       const seq = ++gammaSeq;
+      dispatchedSeq = seq;
+      // A different command is about to change the screen: the old success no
+      // longer describes it. Only this request's own success sets it again.
+      lastAppliedKey = '';
       try {
         const res = req.isPaused
           ? await invoke('restore_display_gamma', { seq })
@@ -793,7 +830,9 @@ function handleGammaStatus(payload) {
   if (!IS_NATIVE || !payload || typeof payload.seq !== 'number') return;
   const res = payload.result;
   if (!res || typeof res.applied !== 'boolean') return;
-  if (payload.seq < hardwareSeq) return; // a newer apply/restore result already arrived
+  // A newer command was sent (even if its reply hasn't come back yet): this
+  // event is about an older one and must not touch the cache or the status.
+  if (payload.seq < Math.max(hardwareSeq, dispatchedSeq)) return;
   const prevTotal = state.hardwareResult?.displaysTotal;
   state.hardwareActive = res.applied;
   state.hardwareResult = res;
@@ -811,7 +850,7 @@ function pushGammaToHardware(kelvin, brightness, effect, isPaused) {
   const effKelvin = isPaused ? 6500 : Math.round(kelvin);
   const effBrightness = isPaused ? 100 : brightness;
   const effMode = isPaused ? 'normal' : effect;
-  const key = `${effKelvin}:${effBrightness}:${effMode}`;
+  const key = gammaKey(isPaused, effKelvin, effBrightness, effMode);
   activeGammaKey = key;
 
   if (!IS_NATIVE) return Promise.resolve();
@@ -827,8 +866,31 @@ function pushGammaToHardware(kelvin, brightness, effect, isPaused) {
  * the schedule from these (schedule.rs mirrors evaluateCurrentOutput).
  */
 let lastPushedSchedule = '';
+// While a point or fade handle is held, or a slider is mid-move, the schedule
+// is not saved to the native side; it is saved once when you let go.
+let curveDragging = false;
+let scheduleHold = false;
+// Set by bindEvents: ends a curve drag without saving it (puts the points back).
+let cancelCurveDrag = () => {};
+// A slider holds the schedule from its first 'input' until 'change' (release),
+// window blur, or 2 s without input, so a schedule tick between two inputs
+// doesn't save the half-way value either.
+let scheduleHoldTimer = 0;
+function releaseScheduleHold(push = true) {
+  clearTimeout(scheduleHoldTimer);
+  scheduleHoldTimer = 0;
+  if (!scheduleHold) return;
+  scheduleHold = false;
+  if (push) pushScheduleToNative();
+}
+const withScheduleHeld = fn => e => {
+  scheduleHold = true;
+  clearTimeout(scheduleHoldTimer);
+  scheduleHoldTimer = setTimeout(() => releaseScheduleHold(), 2000);
+  fn(e);
+};
 function pushScheduleToNative() {
-  if (!IS_NATIVE) return;
+  if (!IS_NATIVE || curveDragging || scheduleHold) return;
   const config = {
     enabled: state.enabled,
     mode: state.mode,
@@ -1110,7 +1172,7 @@ function refreshOutput() {
   // Build from the effective values, so a paused display reads neutral even
   // while an effect such as Darkroom is still selected.
   const ramp = buildGammaRamp(effKelvin, effBrightness, effMode);
-  const targetKey = `${effKelvin}:${effBrightness}:${effMode}`;
+  const targetKey = gammaKey(out.isPaused, effKelvin, effBrightness, effMode);
   const hwMatch = IS_NATIVE && state.hardwareActive && state.hardwareResult
     && lastAppliedKey === targetKey
     && Array.isArray(state.hardwareResult.multipliers)
@@ -1292,10 +1354,12 @@ function syncControlsFromState() {
 
 let previewTimer = 0;
 function start24hPreview() {
-  if (state.previewing) {
+  if (previewTimer) {
     stop24hPreview();
     return;
   }
+  // Playback owns the preview: a drag in progress is dropped, a scrub ends.
+  cancelCurveDrag();
   state.previewing = true;
   state.previewMinutes = currentMinutes();
   const startMin = state.previewMinutes;
@@ -1317,9 +1381,12 @@ function start24hPreview() {
 }
 
 function stop24hPreview() {
-  if (!state.previewing) return;
-  clearInterval(previewTimer);
+  // Clear the timer first: something else (a drag) may already have turned
+  // previewing off, and the interval must never outlive the preview.
+  const hadTimer = previewTimer !== 0;
+  if (hadTimer) clearInterval(previewTimer);
   previewTimer = 0;
+  if (!state.previewing && !hadTimer) return;
   state.previewing = false;
   state.previewMinutes = null;
   const btn = $('#btn-preview');
@@ -1475,7 +1542,9 @@ function bindEvents() {
   });
 
   // Manual warmth & brightness sliders
-  on('#slider-manual', 'input', e => {
+  // Sliders change the screen live while moving; the schedule is saved to the
+  // native side once, when the slider is released ('change').
+  on('#slider-manual', 'input', withScheduleHeld(e => {
     state.manualK = clampNum(Number(e.target.value), 1200, 6500, DEFAULTS.manualK);
     state.mode = 'manual';
     saveValue('manualK', state.manualK);
@@ -1485,13 +1554,16 @@ function bindEvents() {
     syncControlsFromState();
     renderSidebar();
     refreshOutput();
-  });
-  on('#slider-brightness', 'input', e => {
+  }));
+  on('#slider-brightness', 'input', withScheduleHeld(e => {
     state.brightness = Number(e.target.value);
     clearPauseAndEnable();
     saveValue('brightness', state.brightness);
     refreshOutput();
-  });
+  }));
+  on('#slider-manual', 'change', () => releaseScheduleHold());
+  on('#slider-brightness', 'change', () => releaseScheduleHold());
+  window.addEventListener('blur', () => releaseScheduleHold());
 
   // Quick mode cards
   on('#mode-schedule', 'click', returnToSolar);
@@ -1527,6 +1599,15 @@ function bindEvents() {
     let drag = null; // 'scrub' | 'point' | 'fade'
     let dragRaf = 0;
     let pending = null;
+    // The curve as it was when a point or fade drag began, to tell a real
+    // edit from a click and to put it back if the drag is cancelled.
+    let before = null;
+    // The pointer that started the drag (others are ignored) and whether it
+    // has moved; a press and release without a move is a click.
+    let dragPointer = null;
+    let moved = false;
+    const ownPointer = e => dragPointer === null || e?.pointerId === undefined || e.pointerId === dragPointer;
+    const snapshot = () => ({ points: JSON.stringify(state.points), selectedPoint: state.selectedPoint });
     const toCurve = (clientX, clientY) => {
       const rect = plot.getBoundingClientRect();
       const rx = rect.width ? Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)) : 0;
@@ -1548,41 +1629,84 @@ function bindEvents() {
       }
       refreshOutput();
     };
-    const endDrag = () => {
+    /** Ends a drag. `commit` false (cancel, lost pointer, window blur) puts the curve back. */
+    const endDrag = (commit = true, e = null) => {
       if (!drag) return;
-      const was = drag;
-      drag = null;
+      if (commit && moved) {
+        // Where the pointer was let go is the final position; failing that, a
+        // move still waiting for its animation frame.
+        if (e && Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) applyDrag({ x: e.clientX, y: e.clientY });
+        else if (dragRaf && pending) applyDrag(pending);
+      }
       if (dragRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(dragRaf);
       dragRaf = 0;
+      pending = null;
+      const was = drag;
+      const start = before;
+      drag = null;
+      before = null;
+      dragPointer = null;
+      moved = false;
+      curveDragging = false;
       state.previewing = false;
       state.previewMinutes = null;
-      if (was === 'point' || was === 'fade') curveEdited();
-      else refreshOutput();
+      if ((was === 'point' || was === 'fade') && start) {
+        if (!commit) {
+          state.points = JSON.parse(start.points);
+          state.selectedPoint = start.selectedPoint;
+          refreshOutput();
+        } else if (JSON.stringify(state.points) !== start.points) {
+          curveEdited();
+        } else {
+          // Just a click: selecting a point changes nothing else.
+          refreshOutput();
+        }
+      } else {
+        refreshOutput();
+      }
+    };
+    cancelCurveDrag = () => endDrag(false);
+    const capture = e => {
+      try { curveWrap.setPointerCapture?.(e.pointerId); } catch { /* not capturable */ }
     };
 
     curveWrap.addEventListener('pointerdown', e => {
       if (e.button !== undefined && e.button !== 0) return;
+      if (drag) {
+        if (!ownPointer(e)) return; // a second pointer while one is dragging
+        endDrag(true); // the same pointer again: its release was missed
+      }
       stop24hPreview();
+      dragPointer = e.pointerId ?? null;
+      moved = false;
       const handle = e.target.closest?.('.curve-pt');
       if (handle) {
         e.preventDefault();
         state.selectedPoint = Number(handle.dataset.index) || 0;
         handle.focus?.();
+        before = snapshot();
         drag = 'point';
+        curveDragging = true;
+        capture(e);
         refreshOutput();
         return;
       }
       if (e.target.closest?.('.curve-fade')) {
         e.preventDefault();
+        before = snapshot();
         drag = 'fade';
+        curveDragging = true;
+        capture(e);
         return;
       }
       if (!e.target.closest?.('#curve-plot')) return;
+      // No pointer capture here: it would retarget the double-click that adds a point.
       drag = 'scrub';
       applyDrag({ x: e.clientX, y: e.clientY });
     });
     window.addEventListener('pointermove', e => {
-      if (!drag) return;
+      if (!drag || !ownPointer(e)) return;
+      moved = true;
       pending = { x: e.clientX, y: e.clientY };
       if (typeof requestAnimationFrame !== 'function') {
         applyDrag(pending);
@@ -1595,8 +1719,11 @@ function bindEvents() {
         });
       }
     });
-    window.addEventListener('pointerup', endDrag);
-    window.addEventListener('pointercancel', endDrag);
+    window.addEventListener('pointerup', e => { if (ownPointer(e)) endDrag(true, e); });
+    window.addEventListener('pointercancel', e => { if (ownPointer(e)) endDrag(false); });
+    window.addEventListener('blur', () => endDrag(false));
+    // Fires after pointerup too, when the drag has already ended (a no-op then).
+    curveWrap.addEventListener('lostpointercapture', e => { if (ownPointer(e)) endDrag(false); });
     plot.addEventListener('dblclick', e => {
       if (e.target.closest?.('.curve-pt, .curve-fade')) return;
       addPointAt(toCurve(e.clientX, e.clientY).minutes);
@@ -1668,8 +1795,14 @@ function bindEvents() {
   on('#pe-time', 'change', e => {
     const t = parseTimeInput(e.target.value);
     if (t === null) return;
-    if (!moveSelectedPoint(t)) toast('Another point is already at that time');
-    curveEdited();
+    const prev = JSON.stringify(state.points);
+    if (!moveSelectedPoint(t)) {
+      toast('Another point is already at that time');
+      refreshOutput();
+      return;
+    }
+    if (JSON.stringify(state.points) !== prev) curveEdited();
+    else refreshOutput();
   });
   on('#pe-start', 'change', e => {
     const t = parseTimeInput(e.target.value);
@@ -1677,12 +1810,13 @@ function bindEvents() {
     setSelectedFadeStart(t);
     curveEdited();
   });
-  on('#pe-k', 'input', e => {
+  on('#pe-k', 'input', withScheduleHeld(e => {
     const p = state.points[state.selectedPoint];
     if (!p) return;
     p.k = clampNum(Number(e.target.value), 1200, 6500, p.k);
     curveEdited();
-  });
+  }));
+  on('#pe-k', 'change', () => releaseScheduleHold());
   on('#pe-ease', 'click', e => {
     const btn = e.target.closest('button[data-val]');
     const p = state.points[state.selectedPoint];

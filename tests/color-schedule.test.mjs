@@ -58,8 +58,9 @@ function loadEngine(overrides = {}) {
     Promise,
     setTimeout: () => 1,
     clearTimeout: () => {},
-    setInterval: () => 1,
-    clearInterval: () => {},
+    setInterval: overrides.setInterval || (() => 1),
+    clearInterval: overrides.clearInterval || (() => {}),
+    ...(overrides.globals || {}),
     window: { addEventListener() {}, ...(overrides.window || {}) },
     document: {
       documentElement: {
@@ -580,4 +581,302 @@ test('resetSettings resets outline and syncs closeToTray to native backend', asy
   const trayCall = calls.find(c => c.cmd === 'set_close_to_tray');
   assert.ok(trayCall);
   assert.equal(trayCall.args.on, true);
+});
+
+/* ---------- 2026-12-13 audit regressions ---------- */
+
+const OK = { applied: true, stale: false, displaysTotal: 1, displaysUpdated: 1, strength: 1, multipliers: [1, 1, 1], requested: [1, 1, 1] };
+
+/** A native page with recorded commands, window listeners and fake interval timers. */
+function loadNative({ storage, invoke, rect = true, raf } = {}) {
+  const calls = [];
+  const winListeners = new Map();
+  const timers = new Map();
+  let nextTimer = 1;
+  const globals = {};
+  if (raf) {
+    globals.requestAnimationFrame = fn => { raf.queue.push(fn); return raf.queue.length; };
+    globals.cancelAnimationFrame = () => {};
+  }
+  const elements = {};
+  if (rect) {
+    elements['curve-plot'] = {
+      id: 'curve-plot', style: { setProperty() {} }, attrs: new Map(),
+      setAttribute() {}, addEventListener() {}, querySelectorAll() { return []; },
+      classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1440, height: 168 }),
+    };
+  }
+  const ctx = loadEngine({
+    storage,
+    elements,
+    globals,
+    window: {
+      __TAURI_INTERNALS__: {},
+      addEventListener(evt, fn) {
+        if (!winListeners.has(evt)) winListeners.set(evt, []);
+        winListeners.get(evt).push(fn);
+      },
+    },
+    setInterval: fn => { const id = nextTimer++; timers.set(id, fn); return id; },
+    clearInterval: id => { timers.delete(id); },
+    invoke: async (cmd, args) => {
+      calls.push({ cmd, args });
+      return invoke ? invoke(cmd, args) : OK;
+    },
+  });
+  const fireWin = (evt, e = {}) => (winListeners.get(evt) || []).forEach(fn => fn(e));
+  const fire = (key, e) => ctx._listeners.get(key).forEach(fn => fn(e));
+  const handle = index => ({ dataset: { index: String(index) }, focus() {}, closest: sel => (sel === '.curve-pt' ? handle(index) : null) });
+  return { ctx, calls, timers, fireWin, fire, handle };
+}
+
+const gammaCmds = calls => calls.filter(c => c.cmd.endsWith('display_gamma')).map(c => c.cmd.replace('_display_gamma', ''));
+const settle = () => new Promise(r => setImmediate(r));
+
+test('pausing after "6500K at 100%" still sends the restore, and resuming sends an apply', async () => {
+  const { ctx, calls } = loadNative();
+  await ctx.pushGammaToHardware(6500, 100, 'normal', false);
+  await ctx.pushGammaToHardware(6500, 100, 'normal', true);
+  await ctx.pushGammaToHardware(6500, 100, 'normal', false);
+  assert.deepEqual(gammaCmds(calls), ['apply', 'restore', 'apply']);
+});
+
+test('a failed warm apply between two pauses does not let the second pause be skipped', async () => {
+  const { ctx, calls } = loadNative({
+    invoke: cmd => { if (cmd === 'apply_display_gamma') throw new Error('GDI'); return OK; },
+  });
+  await ctx.pushGammaToHardware(6500, 100, 'normal', true);
+  await ctx.pushGammaToHardware(3000, 100, 'normal', false);
+  await ctx.pushGammaToHardware(6500, 100, 'normal', true);
+  assert.deepEqual(gammaCmds(calls), ['restore', 'apply', 'restore']);
+});
+
+test('reopening the window after the movie timer ran out ends Movie Mode instead of renewing it', () => {
+  const ctx = loadEngine({
+    storage: { 'nightlight.effect': '"movie"', 'nightlight.movieUntil': String(Date.now() - 1000) },
+  });
+  ctx.applyEffect(vmGet(ctx, 'state.effect'), false, { preserveTimer: true, refresh: false });
+  assert.equal(vmGet(ctx, 'state.effect'), 'normal');
+  assert.equal(vmGet(ctx, 'state.movieUntil'), 0);
+
+  // Before expiry the same timer carries on, unchanged.
+  const until = Date.now() + 30 * 60000;
+  const running = loadEngine({ storage: { 'nightlight.effect': '"movie"', 'nightlight.movieUntil': String(until) } });
+  running.applyEffect('movie', false, { preserveTimer: true, refresh: false });
+  assert.equal(vmGet(running, 'state.movieUntil'), until);
+  // Only the Movie button starts a fresh 2.5 h.
+  running.applyEffect('movie', false);
+  assert.ok(vmGet(running, 'state.movieUntil') > until);
+});
+
+test('pause until morning lands on the curve morning across daylight-saving changes', () => {
+  const tz = process.env.TZ;
+  process.env.TZ = 'Australia/Sydney';
+  try {
+    const ctx = loadEngine();
+    for (const [y, m, d] of [[2026, 9, 3], [2026, 3, 4], [2026, 11, 12]]) {
+      const t = ctx.nextMorning(new Date(y, m, d, 22, 0));
+      assert.equal(t.getDate(), d + 1, `${y}-${m + 1}-${d}`);
+      assert.equal(t.getHours() * 60 + t.getMinutes(), 420, `${y}-${m + 1}-${d}: ${t.getHours()}:${t.getMinutes()}`);
+    }
+  } finally {
+    if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz;
+  }
+});
+
+test('clicking a point without moving it keeps Manual, pause and Movie as they were', () => {
+  const { ctx, fire, fireWin, handle } = loadNative({
+    storage: {
+      'nightlight.mode': '"manual"',
+      'nightlight.enabled': 'false',
+      'nightlight.effect': '"movie"',
+      'nightlight.movieUntil': String(Date.now() + 60000),
+    },
+  });
+  ctx.bindEvents();
+  fire('curve-container:pointerdown', { button: 0, target: handle(1), preventDefault() {} });
+  fireWin('pointerup');
+  assert.equal(vmGet(ctx, 'state.selectedPoint'), 1, 'the click selects the point');
+  assert.equal(vmGet(ctx, 'state.mode'), 'manual');
+  assert.equal(vmGet(ctx, 'state.enabled'), false);
+  assert.equal(vmGet(ctx, 'state.effect'), 'movie');
+});
+
+test('a time already taken by another point is refused without leaving Manual', () => {
+  const { ctx, fire } = loadNative({ storage: { 'nightlight.mode': '"manual"' } });
+  ctx.bindEvents();
+  vm.runInContext('state.selectedPoint = 1;', ctx);
+  const before = JSON.stringify(vmGet(ctx, 'state.points'));
+  fire('pe-time:change', { target: { value: '07:00' } });
+  assert.equal(JSON.stringify(vmGet(ctx, 'state.points')), before);
+  assert.equal(vmGet(ctx, 'state.mode'), 'manual');
+});
+
+test('a point drag saves the schedule once on release, and a cancelled drag puts the point back', async () => {
+  const { ctx, calls, fire, fireWin, handle } = loadNative();
+  ctx.bindEvents();
+  const scheduleCalls = () => calls.filter(c => c.cmd === 'set_schedule').length;
+  ctx.refreshOutput(); // the page's first save, as at startup
+  const original = JSON.stringify(vmGet(ctx, 'state.points'));
+  const base = scheduleCalls();
+
+  fire('curve-container:pointerdown', { button: 0, target: handle(1), preventDefault() {} });
+  for (let x = 1100; x < 1160; x += 5) fireWin('pointermove', { clientX: x, clientY: 60 });
+  assert.equal(scheduleCalls(), base, 'nothing is saved while dragging');
+  fireWin('pointercancel');
+  assert.equal(JSON.stringify(vmGet(ctx, 'state.points')), original, 'cancel rolls back');
+  assert.equal(vmGet(ctx, 'state.previewing'), false);
+  assert.equal(scheduleCalls(), base, 'a cancelled drag saves nothing');
+
+  fire('curve-container:pointerdown', { button: 0, target: handle(1), preventDefault() {} });
+  for (let x = 1100; x < 1160; x += 5) fireWin('pointermove', { clientX: x, clientY: 60 });
+  fireWin('pointerup');
+  await settle();
+  assert.notEqual(JSON.stringify(vmGet(ctx, 'state.points')), original);
+  assert.equal(scheduleCalls(), base + 1, 'one save per completed drag');
+});
+
+test('releasing a point uses the last position even if its animation frame has not run yet', () => {
+  const raf = { queue: [] };
+  const { ctx, fire, fireWin, handle } = loadNative({ raf });
+  ctx.bindEvents();
+  fire('curve-container:pointerdown', { button: 0, target: handle(1), preventDefault() {} });
+  fireWin('pointermove', { clientX: 1200, clientY: 60 });
+  assert.equal(raf.queue.length, 1, 'the move waits for a frame');
+  fireWin('pointerup');
+  assert.ok(vmGet(ctx, 'state.points').some(p => p.t === 1200), 'the final position was applied');
+});
+
+test('pressing P mid-drag drops the drag, and the preview leaves no timer running', () => {
+  const { ctx, timers, fire, fireWin, handle } = loadNative();
+  ctx.bindEvents();
+  const original = JSON.stringify(vmGet(ctx, 'state.points'));
+  fire('curve-container:pointerdown', { button: 0, target: handle(1), preventDefault() {} });
+  fireWin('pointermove', { clientX: 1200, clientY: 60 });
+  ctx.start24hPreview();
+  fireWin('pointerup');
+  assert.equal(JSON.stringify(vmGet(ctx, 'state.points')), original);
+  for (let i = 0; i < 120 && timers.size; i++) [...timers.values()].forEach(fn => fn());
+  assert.equal(timers.size, 0, 'no orphan interval');
+  assert.equal(vmGet(ctx, 'state.previewing'), false);
+
+  // A second playback, stopped early, also cleans up.
+  ctx.start24hPreview();
+  ctx.stop24hPreview();
+  assert.equal(timers.size, 0);
+});
+
+test('pausing during preview playback ends it, so no later frame overrides the restore', async () => {
+  const { ctx, calls, timers } = loadNative();
+  ctx.start24hPreview();
+  await settle();
+  ctx.togglePower(false);
+  await settle();
+  assert.equal(timers.size, 0);
+  assert.equal(vmGet(ctx, 'state.previewing'), false);
+  assert.equal(gammaCmds(calls).at(-1), 'restore');
+  ctx.start24hPreview();
+  ctx.stop24hPreview();
+  ctx.pauseForOneHour();
+  ctx.start24hPreview();
+  ctx.pauseUntilSunrise();
+  assert.equal(timers.size, 0);
+});
+
+test('slider sweeps change the screen live but save the schedule once, on release', async () => {
+  const { ctx, calls, fire } = loadNative();
+  ctx.bindEvents();
+  const scheduleCalls = () => calls.filter(c => c.cmd === 'set_schedule').length;
+  const base = scheduleCalls();
+  for (const v of ['3000', '3100', '3200', '3300']) fire('pe-k:input', { target: { value: v } });
+  for (const v of ['70', '75', '80']) fire('slider-brightness:input', { target: { value: v } });
+  assert.equal(scheduleCalls(), base);
+  fire('pe-k:change', {});
+  fire('slider-brightness:change', {});
+  await settle();
+  assert.equal(scheduleCalls(), base + 1, 'one save carries both changes');
+  const cfg = calls.filter(c => c.cmd === 'set_schedule').at(-1).args.config;
+  assert.equal(cfg.brightness, 80);
+});
+
+/* ---------- 2026-12-13 fix-review regressions ---------- */
+
+test('a late status event for an old restore cannot make the next pause be skipped', async () => {
+  let releaseApply;
+  const { ctx, calls } = loadNative({
+    invoke: async cmd => {
+      if (cmd === 'restore_display_gamma') return { ...OK, displaysTotal: 2, displaysUpdated: 1 };
+      if (cmd === 'apply_display_gamma') {
+        await new Promise(r => { releaseApply = r; });
+        return { ...OK, applied: false, displaysUpdated: 0, strength: 0 };
+      }
+      return OK;
+    },
+  });
+  await ctx.pushGammaToHardware(6500, 100, 'normal', true); // pause, 1 of 2 restored
+  const restoreSeq = calls.at(-1).args.seq;
+  const applying = ctx.pushGammaToHardware(3000, 100, 'normal', false); // reply held
+  await settle();
+  // Rust's retry finishes the old restore and reports it while the apply is pending.
+  ctx.handleGammaStatus({ seq: restoreSeq, result: { ...OK, displaysTotal: 2, displaysUpdated: 2 } });
+  ctx.pushGammaToHardware(6500, 100, 'normal', true); // pause again
+  releaseApply();
+  await applying;
+  await settle();
+  assert.deepEqual(gammaCmds(calls), ['restore', 'apply', 'restore']);
+});
+
+test('pressing H during a point drag keeps the pause after release', async () => {
+  const { ctx, calls, fire, fireWin, handle } = loadNative();
+  ctx.bindEvents();
+  const original = JSON.stringify(vmGet(ctx, 'state.points'));
+  fire('curve-container:pointerdown', { button: 0, pointerId: 1, target: handle(1), preventDefault() {} });
+  fireWin('pointermove', { pointerId: 1, clientX: 1200, clientY: 60 });
+  ctx.pauseForOneHour();
+  fireWin('pointerup', { pointerId: 1, clientX: 1210, clientY: 60 });
+  ctx.refreshOutput(); // a later schedule tick
+  await settle();
+  assert.ok(vmGet(ctx, 'state.pauseUntil') > Date.now(), 'still paused');
+  assert.equal(JSON.stringify(vmGet(ctx, 'state.points')), original, 'the drag was dropped');
+  assert.equal(gammaCmds(calls).at(-1), 'restore');
+  const saved = calls.filter(c => c.cmd === 'set_schedule').at(-1).args.config;
+  assert.ok(saved.pauseUntil > Date.now(), 'the pause reached the native schedule');
+});
+
+test('a drag ends where its own pointer is released, and other pointers are ignored', () => {
+  const raf = { queue: [] };
+  const { ctx, fire, fireWin, handle } = loadNative({ raf });
+  ctx.bindEvents();
+  fire('curve-container:pointerdown', { button: 0, pointerId: 1, target: handle(1), preventDefault() {} });
+  fireWin('pointermove', { pointerId: 1, clientX: 1200, clientY: 60 });
+  fireWin('pointermove', { pointerId: 2, clientX: 1300, clientY: 60 }); // another finger
+  fireWin('pointerup', { pointerId: 2, clientX: 1300, clientY: 60 });
+  assert.notEqual(vmGet(ctx, 'state.points').some(p => p.t === 1300), true);
+  fireWin('pointerup', { pointerId: 1, clientX: 1230, clientY: 60 });
+  const ts = vmGet(ctx, 'state.points').map(p => p.t);
+  assert.ok(ts.includes(1230), `released at 1230, got ${ts}`);
+
+  // A click (no move) never shifts the point, even if the release is a pixel off.
+  const before = JSON.stringify(vmGet(ctx, 'state.points'));
+  fire('curve-container:pointerdown', { button: 0, pointerId: 3, target: handle(0), preventDefault() {} });
+  fireWin('pointerup', { pointerId: 3, clientX: 3, clientY: 3 });
+  assert.equal(JSON.stringify(vmGet(ctx, 'state.points')), before);
+});
+
+test('a schedule tick between two slider inputs saves nothing until release', async () => {
+  const { ctx, calls, fire } = loadNative();
+  ctx.bindEvents();
+  ctx.refreshOutput();
+  await settle();
+  const scheduleCalls = () => calls.filter(c => c.cmd === 'set_schedule').length;
+  const base = scheduleCalls();
+  fire('slider-brightness:input', { target: { value: '65' } });
+  ctx.refreshOutput(); // schedule tick
+  fire('slider-brightness:input', { target: { value: '70' } });
+  assert.equal(scheduleCalls(), base);
+  fire('slider-brightness:change', {});
+  await settle();
+  assert.equal(scheduleCalls(), base + 1);
+  assert.equal(calls.filter(c => c.cmd === 'set_schedule').at(-1).args.config.brightness, 70);
 });

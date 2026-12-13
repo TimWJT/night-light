@@ -1,6 +1,6 @@
 {
   "name": "night-light",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "A circadian screen warmer and blue-light filter that gets out of the way",
   "scripts": {
     "test": "node --test",

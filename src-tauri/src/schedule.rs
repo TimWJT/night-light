@@ -81,6 +81,18 @@ impl ScheduleConfig {
     /// The curve to follow, cleaned up the same way the page does.
     pub fn curve(&self) -> Vec<CurvePoint> {
         match &self.points {
+            Some(p) if self.mode == "curve" && !p.is_empty() => {
+                let mut pts = p.clone();
+                pts.retain(|q| q.t.is_finite() && q.k.is_finite());
+                for q in &mut pts {
+                    q.t = wrap(q.t);
+                    q.k = q.k.clamp(1200.0, 6500.0);
+                }
+                pts.sort_by(|a,b| a.t.total_cmp(&b.t));
+                pts.dedup_by(|a,b| a.t == b.t);
+                pts.truncate(12);
+                pts
+            }
             Some(p) if !p.is_empty() => normalize_points(p),
             _ => make_points(
                 clamp_num(self.day_k.unwrap_or(6500.0), 1200.0, 6500.0, 6500.0),
@@ -216,6 +228,30 @@ pub fn curve_kelvin(minutes: f64, points: &[CurvePoint]) -> f64 {
     }
 }
 
+// Periodic monotone Hermite curve, matching makeCurve in src/curve.js.
+// Legacy schedules retain their fade durations until the first panel open.
+fn smooth_curve(minutes: f64, points: &[CurvePoint]) -> f64 {
+    let n = points.len();
+    if n < 2 { return points.first().map_or(6500.0, |p| p.k); }
+    let span = |i: usize| wrap(points[(i + 1) % n].t - points[i].t);
+    let slope = |i: usize| (points[(i + 1) % n].k - points[i].k) / span(i);
+    let tangent = |i: usize| {
+        let p = (i + n - 1) % n;
+        let (prev, next) = (slope(p), slope(i));
+        if prev * next <= 0.0 { return 0.0; }
+        let a = 2.0 * span(i) + span(p);
+        let b = span(i) + 2.0 * span(p);
+        (a + b) / (a / prev + b / next)
+    };
+    let j = points.partition_point(|p| p.t <= wrap(minutes)) % n;
+    let i = (j + n - 1) % n;
+    let h = span(i);
+    let u = wrap(minutes - points[i].t) / h;
+    let v = 1.0 - u;
+    points[i].k + (points[j].k - points[i].k) * u * u * (3.0 - 2.0 * u)
+        + h * u * v * (v * tangent(i) - u * tangent(j))
+}
+
 /// Port of `evaluateCurrentOutput` (without the preview).
 pub fn evaluate(cfg: &ScheduleConfig, clock: &Clock) -> Target {
     let paused = !cfg.enabled || cfg.pause_until > clock.now_ms;
@@ -223,6 +259,14 @@ pub fn evaluate(cfg: &ScheduleConfig, clock: &Clock) -> Target {
         return Target { kelvin: 6500, brightness: 100.0, effect: "normal".into(), paused: true };
     }
     let brightness = clamp_num(cfg.brightness, 20.0, 100.0, 100.0);
+    if cfg.mode == "curve" {
+        return Target {
+            kelvin: js_round(smooth_curve(clock.minutes as f64, &cfg.curve())) as u32,
+            brightness,
+            effect: "curve".into(),
+            paused: false,
+        };
+    }
     let movie_expired = cfg.movie_until > 0.0 && clock.now_ms >= cfg.movie_until;
     let effect = match cfg.effect.as_str() {
         "movie" if movie_expired => "normal",
@@ -313,6 +357,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn smooth_curve_matches_editor() {
+        #[derive(Deserialize)]
+        struct Fixture { points: Vec<CurvePoint>, values: Vec<u32> }
+        let fixtures: Vec<Fixture> = serde_json::from_str(include_str!("smooth-parity.json")).unwrap();
+        for fixture in fixtures {
+            for (index, value) in fixture.values.iter().enumerate() {
+                let minute = index * 10;
+                assert_eq!(js_round(smooth_curve(minute as f64, &fixture.points)) as u32, *value, "minute {minute}");
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_graph_wraps_and_resumes() {
+        let cfg: ScheduleConfig = serde_json::from_str(r#"{"mode":"curve","pauseUntil":50,"points":[{"t":120.5,"k":1200},{"t":1320.5,"k":6500}]}"#).unwrap();
+        assert_eq!(smooth_curve(0.5, &cfg.curve()), 3850.0);
+        assert!(evaluate(&cfg, &Clock { minutes: 0, now_ms: 49.0 }).paused);
+        let result = evaluate(&cfg, &Clock { minutes: 0, now_ms: 50.0 });
+        assert_eq!((result.kelvin, result.effect.as_str()), (3867, "curve"));
     }
 
     #[test]

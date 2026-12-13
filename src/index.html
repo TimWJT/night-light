@@ -1,377 +1,178 @@
 <!doctype html>
-<html lang="en" data-width="normal" data-font="sans" data-outline="off" data-effect="normal">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Night Light</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Ccircle cx='256' cy='256' r='246' fill='%231e2235'/%3E%3Cpath fill='%23f59e0b' d='M236 133.5A134 134 0 1 0 388.5 286A108 108 0 0 1 236 133.5Z'/%3E%3C/svg%3E">
-<script>/*__STARTUP__*/</script>
-<style>/*__CSS__*/</style>
-</head>
-<body>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Night Light</title>
+    <script>/*__STARTUP__*/</script>
+    <style>/*__CSS__*/</style>
+  </head>
+  <body>
+    <svg width="0" height="0" style="position: absolute; width: 0; height: 0" aria-hidden="true">
+      <defs>
+        <filter id="tint" color-interpolation-filters="sRGB">
+          <feColorMatrix id="channels" type="matrix" />
+        </filter>
+      </defs>
+    </svg>
+    <main id="panel">
+      <div id="home">
+        <header>
+          <svg id="logo" viewBox="0 0 32 32" fill="currentColor">
+            <path d="M15 2A14 14 0 1 0 30 18 12 12 0 0 1 15 2" />
+            <path d="M23 1q0 7 7 7-7 0-7 7 0-7-7-7 7 0 7-7" />
+          </svg>
+          <h1>Night Light</h1>
 
-<div id="tint-overlay" aria-hidden="true"></div>
-<div id="dim-overlay" aria-hidden="true"></div>
-
-<div id="chrome">
-<header id="bar">
-  <button class="btn primary" id="btn-power" title="Toggle display warmth (Space)" aria-pressed="true">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-    <span id="power-label">Active</span>
-  </button>
-
-  <button class="btn" id="btn-outline" title="Lighting presets &amp; modes (o)" aria-pressed="false">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h13"/></svg>
-  </button>
-
-  <span id="live" class="on" title="Display gamma controller active"></span>
-  <span id="title"><b>Sunset</b> &middot; 3400K</span>
-  <span id="docmeta">100% &middot; R 100% G 74% B 48%</span>
-
-  <span class="spacer"></span>
-
-  <button class="btn" id="btn-warmer" title="Warmer / less blue (-)">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M5 12h14"/></svg>
-  </button>
-  <span id="zoomval" role="button" tabindex="0" title="Click to return to schedule (0)">3400K</span>
-  <button class="btn" id="btn-cooler" title="Cooler / more daylight (+)">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-  </button>
-
-  <button class="btn" id="btn-preview" title="Play your 24-hour curve (p)" aria-pressed="false">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
-  </button>
-
-  <span class="sep"></span>
-
-  <button class="btn" id="btn-pause-hour" title="Pause for 1 hour (h)" aria-pressed="false">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-  </button>
-  <button class="btn" id="btn-effect" title="Color effect: Normal (e)" aria-pressed="false">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.67 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9z"/></svg>
-  </button>
-  <button class="btn" id="btn-width" title="Width (w)" aria-pressed="false">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 8 3 12l4 4M17 8l4 4-4 4M3 12h18"/></svg>
-  </button>
-  <button class="btn" id="btn-font" title="Font (f)" aria-pressed="false">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 11 5l6 14M7.5 14h7"/></svg>
-  </button>
-  <button class="btn" id="btn-theme" title="Theme (t)" aria-pressed="false">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z"/></svg>
-  </button>
-  <button class="btn" id="btn-settings" title="Settings (,)" aria-pressed="false" aria-haspopup="dialog">
-    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9v0a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-  </button>
-</header>
-</div>
-
-<div id="shell">
-  <nav id="outline" aria-label="Lighting presets and effects">
-    <h4>Lighting Presets</h4>
-    <div id="preset-list"></div>
-    <h4 style="margin-top:18px">Color Effects</h4>
-    <div id="effect-list"></div>
-    <h4 style="margin-top:18px">Quick Temp</h4>
-    <div id="quick-temp-list"></div>
-  </nav>
-
-  <div id="stage">
-    <main id="scroller" tabindex="0">
-      <div id="canvas">
-        <article id="doc">
-          <!-- Hero status header -->
-          <section class="nl-hero" id="hero-card">
-            <div class="hero-top">
-              <div>
-                <div class="phase-pill" id="phase-badge">
-                  <span class="phase-dot" id="phase-swatch"></span>
-                  <span id="phase-name">Sunset</span>
-                </div>
-                <h1 id="hero-kelvin">3400K <span id="hero-desc">Warm White / Halogen</span></h1>
-                <p class="hero-sub" id="hero-sub">Your curve</p>
-              </div>
-              <div class="hero-meta">
-                <div class="stat-pill">
-                  <span class="stat-label">Next change</span>
-                  <strong id="stat-next-time">18:30</strong>
-                </div>
-                <div class="stat-pill">
-                  <span class="stat-label">Heading to</span>
-                  <strong id="stat-next-k">3400K</strong>
-                </div>
-                <div class="stat-pill">
-                  <span class="stat-label">Curve</span>
-                  <strong id="stat-next-shape">Smooth</strong>
-                </div>
-              </div>
-            </div>
-
-            <!-- Your 24-hour warmth curve: drag the dots to shape it -->
-            <div class="curve-wrap" id="curve-container" role="group" aria-label="Your 24-hour warmth curve" title="Drag a dot to move it. Double-click the line to add a dot. Click empty space to preview that time">
-              <div class="curve-plot" id="curve-plot">
-                <svg id="solar-svg" viewBox="0 0 640 168" preserveAspectRatio="none" aria-hidden="true">
-                  <defs>
-                    <linearGradient id="curve-grad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>
-                      <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.02"/>
-                    </linearGradient>
-                  </defs>
-                  <g class="curve-grid">
-                    <line x1="0" y1="18" x2="640" y2="18"/>
-                    <line x1="0" y1="78" x2="640" y2="78"/>
-                    <line x1="0" y1="138" x2="640" y2="138"/>
-                    <line x1="160" y1="0" x2="160" y2="146" stroke-dasharray="3 3"/>
-                    <line x1="320" y1="0" x2="320" y2="146" stroke-dasharray="3 3"/>
-                    <line x1="480" y1="0" x2="480" y2="146" stroke-dasharray="3 3"/>
-                  </g>
-                  <path id="curve-area" d="" fill="url(#curve-grad)"/>
-                  <path id="curve-line" d="" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
-                  <path id="curve-sel" d="" fill="none" stroke="var(--fg-strong)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
-                  <line id="curve-cursor" x1="320" y1="8" x2="320" y2="146" stroke="var(--fg)" stroke-width="1.5" stroke-dasharray="2 2" vector-effect="non-scaling-stroke"/>
-                  <g class="curve-labels">
-                    <text x="10" y="162">00:00</text>
-                    <text x="160" y="162" text-anchor="middle">06:00</text>
-                    <text x="320" y="162" text-anchor="middle">12:00</text>
-                    <text x="480" y="162" text-anchor="middle">18:00</text>
-                    <text x="630" y="162" text-anchor="end">24:00</text>
-                    <text x="8" y="14" class="temp-axis">6500K</text>
-                    <text x="8" y="74" class="temp-axis">3850K</text>
-                    <text x="8" y="134" class="temp-axis">1200K</text>
-                  </g>
-                </svg>
-                <div id="curve-handles"></div>
-              </div>
-              <div class="curve-footer">
-                <span id="curve-time-label">Now: <b>02:15</b></span>
-                <span id="curve-hint">Drag a dot to move it &middot; Double-click the line to add one &middot; Press <kbd>p</kbd> to play 24h</span>
-              </div>
-            </div>
-
-            <!-- The selected point -->
-            <div class="point-editor" id="point-editor" aria-label="Selected point">
-              <div class="pe-head">
-                <button type="button" class="btn" id="pe-prev" title="Select the previous point" aria-label="Previous point">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
-                </button>
-                <div class="pe-heading">
-                  <span class="swatch" id="pe-swatch"></span>
-                  <b id="pe-title">Point 1 of 3</b>
-                  <span id="pe-summary"></span>
-                </div>
-                <button type="button" class="btn" id="pe-next" title="Select the next point" aria-label="Next point">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
-                </button>
-              </div>
-
-              <div class="pe-grid">
-                <label class="pe-field" for="pe-start">Start fading at <input type="time" id="pe-start" step="300"></label>
-                <label class="pe-field" for="pe-time">Reach the warmth at <input type="time" id="pe-time" step="300"></label>
-              </div>
-
-              <div class="pe-warmth">
-                <div class="slider-head">
-                  <label for="pe-k">Warmth</label>
-                  <div class="slider-readout"><b id="pe-k-val">3400K</b><span id="pe-k-desc">Warm</span></div>
-                </div>
-                <input type="range" id="pe-k" class="temp-range" min="1200" max="6500" step="50" value="3400">
-              </div>
-
-              <span class="pe-label">How it fades</span>
-              <div class="seg pe-shapes" id="pe-ease" role="radiogroup" aria-label="How it fades">
-                <button type="button" data-val="smooth" role="radio" aria-checked="true" title="Eases in and out">
-                  <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3C20 3 20 17 38 17"/></svg>Smooth</button>
-                <button type="button" data-val="linear" role="radio" aria-checked="false" title="Same speed the whole way">
-                  <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3 38 17"/></svg>Straight</button>
-                <button type="button" data-val="easeIn" role="radio" aria-checked="false" title="Gentle at first, quicker at the end">
-                  <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3C26 3 34 9 38 17"/></svg>Slow start</button>
-                <button type="button" data-val="easeOut" role="radio" aria-checked="false" title="Most of the change happens early">
-                  <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3C6 11 14 17 38 17"/></svg>Fast start</button>
-                <button type="button" data-val="instant" role="radio" aria-checked="false" title="Jumps straight to the new warmth">
-                  <svg viewBox="0 0 40 20" aria-hidden="true"><path d="M2 3H20V17H38"/></svg>Instant</button>
-              </div>
-
-              <div class="pe-actions">
-                <button type="button" class="btn primary" id="pe-add">Add point</button>
-                <button type="button" class="btn" id="pe-delete">Delete this point</button>
-                <span class="spacer"></span>
-                <button type="button" class="btn" id="pe-reset">Reset curve</button>
-              </div>
-            </div>
-          </section>
-
-          <!-- Manual warmth + Brightness -->
-          <section class="nl-section">
-            <h2>Manual Warmth &amp; Brightness</h2>
-            <p class="section-lead">Moving the warmth slider holds that warmth and stops following your curve. Click &ldquo;Follow My Curve&rdquo; below to go back.</p>
-
-            <div class="slider-stack">
-              <div class="slider-card" id="card-manual">
-                <div class="slider-head">
-                  <div class="slider-title">
-                    <span class="swatch" id="swatch-manual"></span>
-                    <label for="slider-manual">Manual warmth</label>
-                    <span class="phase-tag">Used in Manual Hold</span>
-                  </div>
-                  <div class="slider-readout">
-                    <b id="val-manual">3400K</b>
-                    <span id="desc-manual">Halogen</span>
-                  </div>
-                </div>
-                <input type="range" id="slider-manual" class="temp-range" min="1200" max="6500" step="50" value="3400">
-              </div>
-
-              <div class="slider-card" id="card-brightness">
-                <div class="slider-head">
-                  <div class="slider-title">
-                    <span class="swatch swatch-dim" id="swatch-brightness"></span>
-                    <label for="slider-brightness">Brightness</label>
-                    <span class="phase-tag">Software gamma dimming</span>
-                  </div>
-                  <div class="slider-readout">
-                    <b id="val-brightness">100%</b>
-                    <span id="desc-brightness">Full output</span>
-                  </div>
-                </div>
-                <input type="range" id="slider-brightness" class="dim-range" min="20" max="100" step="2" value="100">
-              </div>
-            </div>
-          </section>
-
-          <!-- Quick Overrides & Modes -->
-          <section class="nl-section">
-            <h2>Quick Modes &amp; Timers</h2>
-            <div class="mode-grid">
-              <button type="button" class="mode-btn" id="mode-schedule" data-active="true">
-                <strong>Follow My Curve</strong>
-                <span>Change warmth through the day along the curve above</span>
-              </button>
-              <button type="button" class="mode-btn" id="mode-manual" data-active="false">
-                <strong>Manual Hold</strong>
-                <span>Lock current warmth (<b id="manual-k-label">3400K</b>) until changed</span>
-              </button>
-              <button type="button" class="mode-btn" id="mode-pause-1h" data-active="false">
-                <strong>Disable for 1 Hour</strong>
-                <span>Full 6500K color accuracy for photo or design work</span>
-              </button>
-              <button type="button" class="mode-btn" id="mode-pause-sunrise" data-active="false">
-                <strong>Disable Until Morning</strong>
-                <span>Back on when your curve reaches its daytime warmth</span>
-              </button>
-              <button type="button" class="mode-btn" id="mode-movie" data-active="false">
-                <strong>Movie Mode (2.5h)</strong>
-                <span>4200K cinema warmth that preserves shadow detail</span>
-              </button>
-              <button type="button" class="mode-btn" id="mode-darkroom" data-active="false">
-                <strong>Darkroom Mode</strong>
-                <span>Deep red monochrome filter to preserve night vision</span>
-              </button>
-            </div>
-          </section>
-
-          <!-- Hardware Gamma & Reading Preview -->
-          <section class="nl-section">
-            <h2>Display Gamma &amp; Reading Preview</h2>
-            <div class="gamma-panel">
-              <div class="gamma-info">
-                <div class="gamma-row">
-                  <span>Backend driver</span>
-                  <code id="driver-status">Win32 GDI SetDeviceGammaRamp</code>
-                </div>
-                <div class="gamma-row">
-                  <span>Channel multipliers</span>
-                  <code id="channel-rgb">R 1.000 &middot; G 0.742 &middot; B 0.481</code>
-                </div>
-                <div class="gamma-row">
-                  <span>Connected displays</span>
-                  <code id="display-list">Primary Display (256-entry LUT)</code>
-                </div>
-              </div>
-              <div class="channel-bars" aria-label="RGB channel output bars">
-                <div class="ch-bar"><span class="ch-name">R</span><div class="ch-track"><div class="ch-fill ch-r" id="bar-r" style="width:100%"></div></div><b id="pct-r">100%</b></div>
-                <div class="ch-bar"><span class="ch-name">G</span><div class="ch-track"><div class="ch-fill ch-g" id="bar-g" style="width:74%"></div></div><b id="pct-g">74%</b></div>
-                <div class="ch-bar"><span class="ch-name">B</span><div class="ch-track"><div class="ch-fill ch-b" id="bar-b" style="width:48%"></div></div><b id="pct-b">48%</b></div>
-              </div>
-            </div>
-
-            <blockquote>
-              <strong>Why this feels easy on the eyes:</strong> Unlike an opaque orange window overlay that washes out black levels and lowers contrast, hardware gamma ramps scale the white point while keeping true blacks at <code>(0, 0, 0)</code>. In browser mode, a color-matrix preview simulates the exact Planckian locus tint.
-            </blockquote>
-
-            <pre><code><span class="hljs-comment">// Planckian blackbody locus &rarr; Win32 GDI 16-bit gamma ramp</span>
-<span class="hljs-keyword">fn</span> <span class="hljs-title">apply_kelvin_ramp</span>(kelvin: <span class="hljs-type">u32</span>, brightness: <span class="hljs-type">f64</span>) -&gt; [[<span class="hljs-type">u16</span>; <span class="hljs-number">256</span>]; <span class="hljs-number">3</span>] {
-    <span class="hljs-keyword">let</span> (r, g, b) = kelvin_to_rgb(kelvin);
-    build_gamma_lut(r, g, b, brightness)
-}</code></pre>
-          </section>
-        </article>
+          <span id="until" role="status" hidden></span
+          ><button
+            id="power"
+            aria-controls="snooze"
+            aria-expanded="false"
+            class="icon end"
+            aria-label="Night Light"
+            aria-pressed="true"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+            >
+              <path d="M12 2v10M6.2 5.5a8.8 8.8 0 1 0 11.6 0" />
+            </svg>
+          </button>
+          <button id="settings" class="icon" aria-label="Settings">
+            <svg
+              style="width: 21px; height: 21px"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linejoin="round"
+              fill="none"
+            >
+              <circle cx="12" cy="12" r="3.2" />
+              <path
+                d="M9.5 4.4 10.3 2h3.4l.8 2.4 2.8 1.6 2.5-.5 1.7 3-1.7 1.9v3.2l1.7 1.9-1.7 3-2.5-.5-2.8 1.6-.8 2.4h-3.4l-.8-2.4L6.7 18l-2.5.5-1.7-3 1.7-1.9v-3.2L2.5 8.5l1.7-3 2.5.5Z"
+              />
+            </svg></button
+          ><button id="dismiss" class="icon" aria-label="Close to tray"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 5L19 19M19 5L5 19"/></svg></button>
+        </header>
+        <div id="plot" aria-label="Daily warmth schedule">
+          <svg id="graph" preserveAspectRatio="none" viewBox="0 0 1440 100"></svg>
+          <div id="marks"></div>
+          <div id="clock"></div>
+          <div id="tip" hidden></div>
+        </div>
+        <footer>
+          <label
+            ><svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.7"
+              stroke-linecap="round"
+            >
+              <circle cx="12" cy="12" r="4" />
+              <path
+                d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"
+              /></svg
+            ><input
+              aria-label="Brightness"
+              id="brightness"
+              type="range"
+              min="20"
+              max="100"
+              step="2"
+              value="100"
+            /><output for="brightness" id="percent">100%</output></label
+          >
+          <div class="row" aria-label="Effect">
+            <div class="seg end" id="effects"><button>Normal</button><button title="Grayscale in this window only">Grayscale</button></div>
+          </div>
+        </footer>
       </div>
+      <section id="prefs" hidden>
+        <header>
+          <button id="back" class="icon" aria-label="Back">
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="m11 5-7 7 7 7M4 12h16" />
+            </svg>
+          </button>
+          <h1>Settings</h1>
+          <button class="end" id="more">More</button
+          ><button class="icon" id="closePrefs" aria-label="Close to tray"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 5L19 19M19 5L5 19"/></svg></button>
+        </header>
+        <section id="advanced" hidden>
+          <h2>Preferences</h2>
+          <div class="group">
+            <button class="item" role="switch" aria-checked="false" id="keep">
+              Keep warmth after quitting<i></i>
+            </button>
+            <button class="item" role="switch" aria-checked="false" id="updates">
+              Check for updates on startup<i></i>
+            </button>
+            <button class="item" id="check">Check for updates</button>
+          </div>
+          <p id="hardware" role="status"></p>
+        </section>
+        <div class="columns">
+          <div>
+            <h2>General</h2>
+            <div class="group">
+              <button class="item" role="switch" aria-checked="false" id="startup">
+                Start with Windows<i></i></button
+              ><button class="item on" role="switch" aria-checked="true" id="closeTray">
+                Close to tray<i></i>
+              </button>
+            </div>
+            <div class="resets" aria-live="polite">
+              <button id="resetSchedule">Reset schedule</button
+              ><button id="resetColours">Reset colours</button>
+            </div>
+          </div>
+          <div>
+            <h2>Graph controls</h2>
+            <div class="group">
+              <div class="item">Add a point<span>Double-click</span></div>
+              <div class="item">Move a point<span>Drag</span></div>
+              <div class="item">Remove a point<span>Right-click</span></div>
+              <div class="item">Undo / Redo<span>Ctrl Z / Ctrl Y</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+      <form id="snooze" aria-label="Turn off for" hidden>
+        <strong>Turn off for</strong>
+        <div class="row">
+          <button type="button" data-hours="1">1 hour</button
+          ><button type="button" data-hours="2">2 hours</button
+          ><button type="button" data-hours="4">4 hours</button>
+        </div>
+        <div class="row">
+          <label
+            ><input
+              id="hours"
+              aria-label="Custom hours"
+              inputmode="decimal"
+              placeholder="Other"
+              required
+              autocomplete="off"
+            />hours</label
+          ><button class="primary">Turn off</button>
+        </div>
+      </form>
+      <div id="notice" role="status" class="row" hidden><span></span></div>
     </main>
-  </div>
-</div>
 
-<div id="settings" role="dialog" aria-label="Settings" aria-modal="true">
-  <div class="field">
-    <label>Schedule mode</label>
-    <div class="seg" id="cfg-mode" role="radiogroup" aria-label="Schedule mode">
-      <button type="button" data-val="schedule" role="radio" aria-checked="true">My curve</button>
-      <button type="button" data-val="manual" role="radio" aria-checked="false">Manual</button>
-    </div>
-    <small id="cfg-mode-hint">My curve changes warmth through the day; Manual holds one warmth</small>
-  </div>
-
-  <div class="field">
-    <label for="cfg-step">Step size (+/-) <b id="cfg-step-val">200K</b></label>
-    <input type="range" id="cfg-step" min="50" max="500" step="50" value="200">
-    <small>Kelvin change per toolbar click or +/- shortcut</small>
-  </div>
-
-  <div class="field">
-    <label for="cfg-textsize">Text size <b id="cfg-textsize-val">16px</b></label>
-    <input type="range" id="cfg-textsize" min="13" max="22" step="1" value="16">
-  </div>
-
-  <div class="field">
-    <span class="field-label">Window preview tint <b></b></span>
-    <label class="check"><input type="checkbox" id="cfg-preview-tint" checked> Tint app window to match warmth</label>
-    <small>Shows the exact color warmth inside this window (off by default on Windows when hardware gamma is active)</small>
-  </div>
-
-  <div class="field" id="cfg-tray-field">
-    <span class="field-label">Close button <b></b></span>
-    <label class="check"><input type="checkbox" id="cfg-close-to-tray" checked> Keep running in the tray when I close the window</label>
-    <small>The schedule keeps working. To stop it, right-click the tray icon and pick Quit Night Light</small>
-    <label class="check"><input type="checkbox" id="cfg-autostart"> Start Night Light when I sign in to Windows</label>
-    <small>Starts hidden in the tray, so your curve runs without opening anything</small>
-  </div>
-
-  <div class="field" id="cfg-restore-quit-field">
-    <span class="field-label">On quit <b></b></span>
-    <label class="check"><input type="checkbox" id="cfg-restore-quit"> Keep warmth active after quitting</label>
-    <small>Off: puts your display's original gamma back when you quit</small>
-  </div>
-
-  <div class="field" id="cfg-update-start-field">
-    <span class="field-label">Startup check <b></b></span>
-    <label class="check"><input type="checkbox" id="cfg-update-on-start" checked> Check for updates on startup</label>
-    <small>Off: the app never contacts the update server on its own</small>
-  </div>
-
-  <div class="field" id="cfg-update">
-    <label>Updates <b id="cfg-version"></b></label>
-    <button class="btn" id="cfg-check" style="width:100%">Check for updates</button>
-    <small id="cfg-update-hint">Checked automatically when the app starts</small>
-  </div>
-
-  <button class="btn primary" id="cfg-reset" style="width:100%">Reset to defaults</button>
-</div>
-
-<div id="toast" role="status" aria-live="polite"></div>
-<div id="update" role="status">
-  <span id="update-text"></span>
-  <button class="btn primary" id="update-go">Update</button>
-  <button class="btn" id="update-later">Later</button>
-</div>
-
-<script>/*__JS__*/</script>
-</body>
+    <script>/*__JS__*/</script>
+  </body>
 </html>

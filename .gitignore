@@ -6,3 +6,7 @@ src-tauri/gen/
 .DS_Store
 Thumbs.db
 .claude/
+
+# Local design sample and screenshots
+/Night Light Preview.html
+/tools/_preview/

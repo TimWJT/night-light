@@ -165,6 +165,10 @@ pub fn kelvin_to_rgb(kelvin: u32) -> (f64, f64, f64) {
 /// White-point channel multipliers (before brightness) for a request.
 pub fn effect_multipliers(kelvin: u32, effect: &str) -> (f64, f64, f64) {
     match effect {
+        "curve" => {
+            let angle = (kelvin.clamp(1200, 6500) - 1200) as f64 / 5300.0 * std::f64::consts::FRAC_PI_2;
+            (1.0, angle.sin(), 1.0 - angle.cos())
+        }
         "darkroom" => (1.0, 0.0, 0.0),
         "movie" => kelvin_to_rgb(4200),
         _ => kelvin_to_rgb(kelvin),
@@ -1107,6 +1111,27 @@ pub(crate) fn resumed() {
     reassert_tick();
 }
 
+// Use the monitor under the pointer and leave the taskbar clear.
+fn reveal(window: &tauri::WebviewWindow) {
+    let _ = window.unminimize();
+    let monitor = window.cursor_position().ok()
+        .and_then(|p| window.monitor_from_point(p.x, p.y).ok().flatten())
+        .or_else(|| window.primary_monitor().ok().flatten());
+    if let Some(monitor) = monitor {
+        let area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let offset = |available: u32, logical: f64| {
+            available.saturating_sub(((logical + 12.0) * scale).round() as u32) as i32
+        };
+        let _ = window.set_position(tauri::PhysicalPosition::new(
+            area.position.x + offset(area.size.width, 500.0),
+            area.position.y + offset(area.size.height, 260.0),
+        ));
+    }
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
 fn build_main_window(app: &tauri::AppHandle, visible: bool) -> tauri::Result<()> {
     let config = app
         .config()
@@ -1117,9 +1142,12 @@ fn build_main_window(app: &tauri::AppHandle, visible: bool) -> tauri::Result<()>
         .cloned()
         .ok_or_else(|| tauri::Error::WindowNotFound)?;
     WEBVIEW_ALIVE.store(true, Ordering::SeqCst);
-    let built = tauri::WebviewWindowBuilder::from_config(app, &config)?.visible(visible).build();
+    let built = tauri::WebviewWindowBuilder::from_config(app, &config)?.visible(false).build();
     match &built {
-        Ok(_) => ticks::webview_changed(true),
+        Ok(window) => {
+            ticks::webview_changed(true);
+            if visible { reveal(window); }
+        }
         Err(_) => WEBVIEW_ALIVE.store(false, Ordering::SeqCst),
     }
     built.map(|_| ())
@@ -1127,9 +1155,7 @@ fn build_main_window(app: &tauri::AppHandle, visible: bool) -> tauri::Result<()>
 
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+        reveal(&window);
         return;
     }
     // WebView2 deadlocks if built on the event-loop thread, so build it off it.
@@ -1138,11 +1164,7 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
     let app = app.clone();
     std::thread::spawn(move || {
-        if build_main_window(&app, true).is_ok() {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_focus();
-            }
-        }
+        let _ = build_main_window(&app, true);
         WEBVIEW_CREATING.store(false, Ordering::SeqCst);
     });
 }
@@ -1251,22 +1273,17 @@ fn set_autostart(on: bool, app: tauri::AppHandle) -> Result<bool, String> {
     launcher.is_enabled().map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn close_panel(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
+}
+
 fn main() {
     let start_hidden = std::env::args().any(|a| a == AUTOSTART_ARG);
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
             show_main_window(app);
         }))
-        .plugin(
-            // Visibility is not restored: a sign-in start stays hidden in the
-            // tray, and a normal start always shows the window.
-            tauri_plugin_window_state::Builder::default()
-                .with_state_flags(
-                    tauri_plugin_window_state::StateFlags::all()
-                        - tauri_plugin_window_state::StateFlags::VISIBLE,
-                )
-                .build(),
-        )
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -1377,6 +1394,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            close_panel,
             list_displays,
             apply_display_gamma,
             restore_display_gamma,

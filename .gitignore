@@ -10,3 +10,7 @@ Thumbs.db
 # Local design sample and screenshots
 /Night Light Preview.html
 /tools/_preview/
+
+# Native build
+native/target/
+native/tools/out/

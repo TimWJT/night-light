@@ -44,6 +44,8 @@ pub struct ScheduleConfig {
     pub pause_until: f64,
     pub keep_on_close: bool,
     pub close_to_tray: bool,
+    /// Native build only (the Tauri page keeps its own copy in localStorage).
+    pub update_on_start: bool,
     // Saved by 1.3.0 and earlier (sunset schedule). Only read to build a
     // curve when no `points` were saved yet.
     #[serde(skip_serializing)]
@@ -69,6 +71,7 @@ impl Default for ScheduleConfig {
             pause_until: 0.0,
             keep_on_close: false,
             close_to_tray: true,
+            update_on_start: true,
             day_k: None,
             sunset_k: None,
             night_k: None,
@@ -232,7 +235,7 @@ pub fn curve_kelvin(minutes: f64, points: &[CurvePoint]) -> f64 {
 
 // Periodic monotone Hermite curve, matching makeCurve in src/curve.js.
 // Legacy schedules retain their fade durations until the first panel open.
-fn smooth_curve(minutes: f64, points: &[CurvePoint]) -> f64 {
+pub fn smooth_curve(minutes: f64, points: &[CurvePoint]) -> f64 {
     let n = points.len();
     if n < 2 { return points.first().map_or(6500.0, |p| p.k); }
     // Two points at the same minute span the whole day, as in curve.js.

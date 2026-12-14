@@ -26,6 +26,6 @@ Notes and open items:
   (Direct2D's rasterizer workers): under the 5 MB target, over the 3 MB stretch.
   Check whether they exit after a minute (the new "MinuteLater" columns).
 - Tauri latency is "window visible"; WebView2 content may paint later, so it is a best case.
-- Not ported yet: tooltips and screen-reader support (UI Automation).
+- Not ported yet: screen-reader support (UI Automation). Tooltips ported 2026-12-14.
 - Not yet hand-checked: on-state colours, Settings and Pause menu views, two monitors,
   DPI change while open. Phase 5 (updater, installers, upgrade test) waits for sign-off.

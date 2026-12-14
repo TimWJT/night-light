@@ -19,7 +19,10 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::{
+    MARGINS, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_POP, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW,
+    TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -215,6 +218,10 @@ struct Panel {
     brush: Option<ID2D1SolidColorBrush>,
     writer: Option<Writer>,
     tracking: bool,
+    /// Hover tips (the Tauri page's `title` attributes): one tool over the whole panel whose
+    /// text follows what is under the mouse. `tip_text` is the text shown now ("" = none).
+    tip: HWND,
+    tip_text: Vec<u16>,
     ui: Ui,
 }
 
@@ -336,6 +343,8 @@ pub fn open() {
             brush: None,
             writer: Some(writer),
             tracking: false,
+            tip: make_tooltip(hwnd),
+            tip_text: vec![0],
             ui: Ui::from_settings(),
         };
         PANEL.with(|p| *p.borrow_mut() = Some(Box::new(panel)));
@@ -511,6 +520,60 @@ fn local_parts(ms: f64) -> (u16, u16, u16, u16, u16) {
         let _ = FileTimeToSystemTime(&ft, &mut utc);
         let _ = SystemTimeToTzSpecificLocalTime(None, &utc, &mut local);
         (local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute)
+    }
+}
+
+/// Where "Off until …" is drawn (see `paint_main`).
+const UNTIL_R: R = R::new(298.0, 12.0, 300.0, 32.0);
+
+/// "14/12/2026, 9:30 pm": the pause end in full, like `Date.toLocaleString()` did (en-AU).
+fn full_time(end: f64) -> String {
+    let (y, mo, d, h, mi) = local_parts(end);
+    let (h12, ampm) = match h {
+        0 => (12, "am"),
+        1..=11 => (h, "am"),
+        12 => (12, "pm"),
+        _ => (h - 12, "pm"),
+    };
+    format!("{d:02}/{mo:02}/{y}, {h12}:{mi:02} {ampm}")
+}
+
+fn tool_info(hwnd: HWND, text: &[u16]) -> TTTOOLINFOW {
+    TTTOOLINFOW {
+        cbSize: size_of::<TTTOOLINFOW>() as u32,
+        uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+        hwnd,
+        uId: hwnd.0 as usize,
+        lpszText: windows::core::PWSTR(text.as_ptr() as *mut u16),
+        ..Default::default()
+    }
+}
+
+/// One tooltip over the whole panel; its text is set as the mouse moves (`Panel::set_tip`).
+/// Owned by the panel, so it goes when the panel is destroyed.
+fn make_tooltip(owner: HWND) -> HWND {
+    unsafe {
+        let Ok(tip) = CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            Some(owner),
+            None,
+            Some(hinstance()),
+            None,
+        ) else {
+            return HWND::default();
+        };
+        SendMessageW(tip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(400)));
+        let empty = [0u16];
+        let info = tool_info(owner, &empty);
+        SendMessageW(tip, TTM_ADDTOOLW, None, Some(LPARAM(&info as *const _ as isize)));
+        tip
     }
 }
 
@@ -1099,6 +1162,50 @@ impl Panel {
         self.invalidate();
     }
 
+    // ---- hover tips ----
+
+    /// The tip for what is under the mouse, as the Tauri page's `title` attributes gave it.
+    fn tip_at(&self, id: Id, x: f32, y: f32) -> String {
+        let ui = &self.ui;
+        if ui.prefs || ui.drag.is_some() || ui.sliding {
+            return String::new();
+        }
+        match id {
+            Id::Power => format!(
+                "{} · Right-click for timed options",
+                if ui.enabled { "Turn Night Light off" } else { "Turn Night Light on" }
+            ),
+            Id::Settings => if ui.warning { ui.hardware.clone() } else { "Settings".into() },
+            Id::Pause => "Turn off for a set time".into(),
+            Id::Slider => format!("{}%", ui.brightness as i64),
+            Id::None | Id::Plot if ui.menu.is_none() => {
+                let red = R::new(PLOT.x - 74.0, PLOT.y + PLOT.h - 8.05, 60.0, 16.1);
+                if red.has(x, y) {
+                    "Darkroom".into()
+                } else if ui.resume_at > 0.0 && UNTIL_R.has(x, y) {
+                    full_time(ui.resume_at)
+                } else {
+                    String::new()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn set_tip(&mut self, text: &str) {
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        if wide == self.tip_text || self.tip.is_invalid() {
+            return;
+        }
+        self.tip_text = wide;
+        unsafe {
+            // Hide the old tip first so a new one waits for the normal hover delay.
+            SendMessageW(self.tip, TTM_POP, None, None);
+            let info = tool_info(self.hwnd, &self.tip_text);
+            SendMessageW(self.tip, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&info as *const _ as isize)));
+        }
+    }
+
     // ---- hit testing ----
 
     fn hit(&self, x: f32, y: f32) -> Id {
@@ -1394,6 +1501,8 @@ impl Panel {
             self.ui.hover = id;
             self.invalidate();
         }
+        let text = self.tip_at(id, x, y);
+        self.set_tip(&text);
         if !self.tracking {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1648,7 +1757,7 @@ impl Panel {
         p.icon(LOGO_STAR, 22.0, 16.0, 0.75, 0.0, ACCENT, true);
         self.paint_header(p, "Night Light", 56.0);
         if ui.resume_at > 0.0 {
-            p.text(&until_text(ui.resume_at), R::new(298.0, 12.0, 300.0, 32.0), 12.0, 400, Align::Right, ACCENT);
+            p.text(&until_text(ui.resume_at), UNTIL_R, 12.0, 400, Align::Right, ACCENT);
         }
         let hover = ui.hover == Id::Power;
         let lift = |c: u32| if hover { brighten(c, 1.12) } else { c };
@@ -2117,6 +2226,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSELEAVE => {
                 p.tracking = false;
+                p.set_tip("");
                 if p.ui.hover != Id::None {
                     p.ui.hover = Id::None;
                     p.invalidate();

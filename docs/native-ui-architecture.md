@@ -85,8 +85,12 @@ A lost target (`EndDraw` error) is rebuilt on the next paint.
 | Undo/redo, reset confirm then undo, notices | Same rules and texts as `main.js` |
 | Keyboard | Tab / Shift+Tab focus order as the DOM, Enter/Space, arrows on dots (±5 min / ±50 K) and the slider (±2), Delete, Ctrl+Z/Y, Escape chain, Shift+F10 / Menu key on power |
 
-Not ported yet: tooltips (`title` attributes) and screen-reader support (UI
-Automation). See "Open items" in `native-ui-benchmarks.md`.
+Tooltips: ported (2026-12-14). One Win32 tooltip over the panel whose text follows the
+mouse (`Panel::tip_at`): power ("Turn Night Light off/on · Right-click for timed
+options"), settings (the display warning, else "Settings"), Pause ("Turn off for a set
+time"), the brightness slider ("NN%"), the "Red" label ("Darkroom") and "Off until …" (the
+full date and time). Curve dots keep their in-panel time/temperature tip. Not ported yet:
+screen-reader support (UI Automation).
 
 ## Settings and upgrade compatibility
 
@@ -103,3 +107,30 @@ Automation). See "Open items" in `native-ui-benchmarks.md`.
   `latest.json` and verifies the same minisign public key before installing.
 - The standalone HTML builds (`dist-standalone/`, `Night Light Preview.html`) are left
   as they are: they are the design reference and the browser version.
+
+## Moving installed users to Inno Setup + ECDSA P-256 (not done yet)
+
+Installed copies today are Tauri builds: NSIS per-user installer in `%LOCALAPPDATA%\Night Light`,
+Tauri updater reading `latest.json` and checking a **minisign** signature. A Tauri copy can only
+install what that pipeline offers, so a direct jump to an Inno Setup + ECDSA release would strand
+them. A clean in-place upgrade works in two releases, with no manual reinstall:
+
+1. **Bridge release (N), still through the Tauri pipeline.** Ship the native exe inside the Tauri
+   NSIS installer, minisign-signed, listed in `latest.json`. Old copies update to it as usual
+   (same folder, same uninstall key, same settings in `%APPDATA%\com.nightlight.desktop`). The
+   native exe in N already carries the ECDSA P-256 updater (Screenshot's `update.rs`) and looks
+   for the new asset names (`night-light-setup.exe` + `.sig`).
+2. **First Inno release (N+1).** Installs to the same `%LOCALAPPDATA%\Night Light`, same exe
+   name. Its `[Code]` finds the old NSIS uninstall entry
+   (`HKCU\...\Uninstall\Night Light`), runs that uninstaller silently (`/S`) first, and leaves
+   `%APPDATA%\com.nightlight.desktop` and the `Run` entry alone. From here on updates are Inno +
+   ECDSA only.
+3. **Keep the old path alive.** Every later release keeps publishing a `latest.json` that points at
+   the bridge release N's NSIS asset (fixed tag URL), so a Tauri copy that was offline for months
+   still lands on N and then follows the native updater.
+
+Who needs a manual reinstall: only people who installed the **MSI** (Tauri's `targets: "all"`
+also builds one) or who turned updates off. MSI users would get a second, NSIS copy on top; tell
+them to uninstall Night Light from Settings > Apps and run the new installer. Stop building the
+MSI from release N on (`"targets": ["nsis"]`).
+

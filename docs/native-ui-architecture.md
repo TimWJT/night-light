@@ -108,18 +108,37 @@ screen-reader support (UI Automation).
 - The standalone HTML builds (`dist-standalone/`, `Night Light Preview.html`) are left
   as they are: they are the design reference and the browser version.
 
-## Moving installed users to Inno Setup + ECDSA P-256 (not done yet)
+## Moving installed users to Inno Setup + ECDSA P-256 (Step 1 done in 1.4.0)
 
 Installed copies today are Tauri builds: NSIS per-user installer in `%LOCALAPPDATA%\Night Light`,
 Tauri updater reading `latest.json` and checking a **minisign** signature. A Tauri copy can only
 install what that pipeline offers, so a direct jump to an Inno Setup + ECDSA release would strand
 them. A clean in-place upgrade works in two releases, with no manual reinstall:
 
-1. **Bridge release (N), still through the Tauri pipeline.** Ship the native exe inside the Tauri
-   NSIS installer, minisign-signed, listed in `latest.json`. Old copies update to it as usual
-   (same folder, same uninstall key, same settings in `%APPDATA%\com.nightlight.desktop`). The
-   native exe in N already carries the ECDSA P-256 updater (Screenshot's `update.rs`) and looks
-   for the new asset names (`night-light-setup.exe` + `.sig`).
+1. **Bridge release (N = 1.4.0), still through the Tauri pipeline. Done.** Ship the native exe
+   inside the Tauri NSIS installer, minisign-signed, listed in `latest.json`. Old copies update to
+   it as usual (same folder, same uninstall key, same settings in `%APPDATA%\com.nightlight.desktop`).
+   How: `tauri.conf.json` has `build.beforeBundleCommand: "node tools/swap-native.mjs"`, which runs
+   after the Tauri binary compiles and before NSIS packs it; it builds `native/` in release and
+   copies `native/target/release/night-light.exe` over `src-tauri/target/release/night-light.exe`
+   (same file name, so install folder, `Run` entry `Night Light` and settings path are unchanged).
+   Tauri then warns that `__TAURI_BUNDLE_TYPE` is missing from the binary; that only matters to the
+   Tauri updater, which the native exe doesn't use. A local 1.4.0 build gave a 322 KB installer
+   whose `night-light.exe` is byte-identical to the native build. Bundle targets are `["nsis"]`
+   (no MSI) and `webviewInstallMode` is `skip`. The workflow also runs the native tests.
+   The native exe carries Stay Awake's ECDSA P-256 updater (`native/src/update.rs`): it finds the
+   newest version through the `/releases/latest` redirect (not `latest.json`), downloads
+   `NightLight-<v>-setup.exe` + `.sig`, checks it against `native/assets/update-key.pub`, runs it
+   with `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-` and quits. A newer release without those
+   assets (a Tauri-style release) opens the release page instead. Only installed copies
+   (`uninstall.exe` or `unins000.exe` next to the exe) check by themselves or run installers.
+   **Before Step 2, Tim must:** back up `%USERPROFILE%\night-light-update-signing-key.txt` (the
+   private half, made by `tools/make-signing-key.ps1`; losing it means installed copies can never
+   update again), then run
+   `Get-Content $HOME\night-light-update-signing-key.txt -Raw | gh secret set UPDATE_SIGNING_KEY -R TimWJT/night-light`.
+   Step 2's workflow must sign with that secret in the same format as Stay Awake's
+   `tools/sign-release.ps1` (hex r||s of the installer's SHA-256) and name the assets exactly
+   `NightLight-<v>-setup.exe` / `.sig` under tag `v<v>`.
 2. **First Inno release (N+1).** Installs to the same `%LOCALAPPDATA%\Night Light`, same exe
    name. Its `[Code]` finds the old NSIS uninstall entry
    (`HKCU\...\Uninstall\Night Light`), runs that uninstaller silently (`/S`) first, and leaves

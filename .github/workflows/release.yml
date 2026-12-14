@@ -34,7 +34,9 @@ jobs:
 
       - uses: swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          workspaces: './src-tauri -> target'
+          workspaces: |
+            ./src-tauri -> target
+            ./native -> target
 
       - run: npm ci
 
@@ -44,6 +46,12 @@ jobs:
 
       - name: Rust tests
         run: npm run build && cargo test --manifest-path src-tauri/Cargo.toml
+        timeout-minutes: 20
+
+      # The installer ships the native exe (native/), swapped in by
+      # tools/swap-native.mjs as tauri.conf.json's beforeBundleCommand.
+      - name: Native tests
+        run: cargo test --release --manifest-path native/Cargo.toml
         timeout-minutes: 20
 
       # tauri.conf.json has an updater pubkey and createUpdaterArtifacts: true.
@@ -101,9 +109,11 @@ jobs:
 
             ### The other files
 
-            `.msi` is an alternative Windows installer for people who specifically need it.
             `.sig` files and `latest.json` (when present) are used by the app's built-in
             updater; you never need to download them.
+
+            Installed Night Light from the old `.msi` installer? Uninstall it from
+            **Settings > Apps** first, then run the `_x64-setup.exe` above.
           releaseDraft: true
           prerelease: false
 

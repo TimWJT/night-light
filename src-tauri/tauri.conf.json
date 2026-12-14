@@ -6,6 +6,7 @@
   "build": {
     "frontendDist": "../dist",
     "beforeBuildCommand": "npm run build",
+    "beforeBundleCommand": "node tools/swap-native.mjs",
     "beforeDevCommand": "npm run build"
   },
   "app": {
@@ -41,7 +42,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis"],
     "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
@@ -56,6 +57,9 @@
     "copyright": "© 2026 Tim Wang",
     "licenseFile": "../LICENSE",
     "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      },
       "nsis": {
         "installMode": "currentUser",
         "startMenuFolder": "Night Light"

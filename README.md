@@ -29,7 +29,9 @@ To build the desktop app:
 npm run app:build
 ```
 
-Installers land in `src-tauri/target/release/bundle/`. A local build needs `TAURI_SIGNING_PRIVATE_KEY` set (the updater signs its artifacts); without it, add `--config '{"bundle":{"createUpdaterArtifacts":false}}'`. Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed. `npm run app:dev` builds `dist/` and launches the Tauri desktop shell.
+Installers land in `src-tauri/target/release/bundle/`. A local build needs `TAURI_SIGNING_PRIVATE_KEY` set (the updater signs its artifacts); without it, add `--config '{"bundle":{"createUpdaterArtifacts":false}}'`. Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
+
+Since 1.4.0 the installer ships the native Win32 + Direct2D build in `native/` instead of the Tauri exe: `tools/swap-native.mjs` (the `beforeBundleCommand`) builds it and copies it over `src-tauri/target/release/night-light.exe` before NSIS packs it, so Tauri installs upgrade in place through the existing updater. The native exe updates itself from signed `NightLight-<v>-setup.exe` releases (ECDSA P-256, key made by `tools/make-signing-key.ps1`). Only an NSIS installer is built now; people on the old `.msi` should uninstall it and run the setup exe. See `docs/native-ui-architecture.md`. `npm run app:dev` builds `dist/` and launches the Tauri desktop shell.
 
 ## What it does
 
@@ -68,6 +70,7 @@ serve.mjs            dev-only static server
 tests/               node --test suite
 dist/                index.html + startup.js + app.css + app.js (what Tauri bundles)
 dist-standalone/     Night Light.html — single-file standalone build
+native/              native Win32 + Direct2D app (what the installer ships since 1.4.0)
 src-tauri/           the native shell
   src/main.rs        Win32 GDI SetDeviceGammaRamp / EnumDisplayDevicesW + exit restoration, tray lifecycle
   src/schedule.rs    the warmth curve ported from curve.js; runs while the window is closed

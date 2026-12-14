@@ -140,7 +140,9 @@ fn clamp_num(v: f64, min: f64, max: f64, fallback: f64) -> f64 {
 }
 
 fn wrap(m: f64) -> f64 {
-    m.rem_euclid(1440.0)
+    // `rem_euclid` of a tiny negative rounds up to exactly 1440.
+    let w = m.rem_euclid(1440.0);
+    if w >= 1440.0 { 0.0 } else { w }
 }
 
 fn valid_ease(e: &str) -> &'static str {
@@ -233,7 +235,11 @@ pub fn curve_kelvin(minutes: f64, points: &[CurvePoint]) -> f64 {
 fn smooth_curve(minutes: f64, points: &[CurvePoint]) -> f64 {
     let n = points.len();
     if n < 2 { return points.first().map_or(6500.0, |p| p.k); }
-    let span = |i: usize| wrap(points[(i + 1) % n].t - points[i].t);
+    // Two points at the same minute span the whole day, as in curve.js.
+    let span = |i: usize| match wrap(points[(i + 1) % n].t - points[i].t) {
+        s if s > 0.0 => s,
+        _ => 1440.0,
+    };
     let slope = |i: usize| (points[(i + 1) % n].k - points[i].k) / span(i);
     let tangent = |i: usize| {
         let p = (i + n - 1) % n;
@@ -286,6 +292,33 @@ pub fn evaluate(cfg: &ScheduleConfig, clock: &Clock) -> Target {
         effect: effect.into(),
         paused: false,
     }
+}
+
+/// When "Pause until morning" ends: the next time the curve climbs back to
+/// its daytime (coolest) value, or 07:00 if the curve never changes.
+pub fn next_morning(cfg: &ScheduleConfig, clock: &Clock) -> f64 {
+    let pts = cfg.curve();
+    let k = |m: i32| {
+        let m = m.rem_euclid(1440) as f64;
+        if cfg.mode == "curve" { smooth_curve(m, &pts) } else { curve_kelvin(m, &pts) }
+    };
+    let day = (0..1440).map(k).fold(f64::MIN, f64::max);
+    let is_day = |m: i32| k(m) >= day - 1.0;
+    let mut was_day = is_day(clock.minutes);
+    let mut ahead = None;
+    for d in 1..=1440 {
+        let now_day = is_day(clock.minutes + d);
+        if now_day && !was_day {
+            ahead = Some(d);
+            break;
+        }
+        was_day = now_day;
+    }
+    let ahead = ahead.unwrap_or(match (420 - clock.minutes).rem_euclid(1440) {
+        0 => 1440,
+        d => d,
+    });
+    clock.now_ms - clock.now_ms.rem_euclid(60_000.0) + ahead as f64 * 60_000.0
 }
 
 /// The PC's local time right now.
@@ -438,6 +471,51 @@ mod tests {
         assert_eq!(cfg.manual_k, 2900.0);
         assert_eq!(cfg.curve(), vec![pt(600.0, 5000.0, 20.0, "easeIn")]);
         assert!(!cfg.close_to_tray);
+    }
+
+    fn starter() -> ScheduleConfig {
+        let points = [(300.0, 2300.0), (540.0, 6500.0), (960.0, 6500.0), (1170.0, 3400.0), (1350.0, 2300.0)]
+            .iter()
+            .map(|&(t, k)| pt(t, k, 30.0, "smooth"))
+            .collect();
+        ScheduleConfig { mode: "curve".into(), points: Some(points), ..Default::default() }
+    }
+
+    #[test]
+    fn pause_until_morning_ends_when_the_curve_is_back_to_daytime() {
+        let cfg = starter();
+        // 22:00 + 30 s: pause ends at 09:00, eleven hours from the start of this minute.
+        const T0: f64 = 999_999_960_000.0; // a whole minute
+        let c = Clock { minutes: 1320, now_ms: T0 + 30_000.0 };
+        // The curve eases in, so it is within 1 K of daytime a minute or two before 09:00.
+        let end = next_morning(&cfg, &c);
+        assert!(end <= T0 + 11.0 * 3_600_000.0 && end >= T0 + 10.9 * 3_600_000.0, "{end}");
+        // During the day it is the next morning, not now.
+        let noon = Clock { minutes: 720, now_ms: T0 };
+        assert_eq!(next_morning(&cfg, &noon), end + 10.0 * 3_600_000.0);
+    }
+
+    #[test]
+    fn pause_until_morning_on_a_flat_curve_ends_at_seven() {
+        let cfg = ScheduleConfig {
+            mode: "curve".into(),
+            points: Some(vec![pt(0.0, 3000.0, 30.0, "smooth")]),
+            ..Default::default()
+        };
+        let minute = 1.0e12 - 40_000.0; // clock()'s time, rounded down to the minute
+        assert_eq!(next_morning(&cfg, &clock(1380)), minute + 8.0 * 3_600_000.0);
+        assert_eq!(next_morning(&cfg, &clock(420)), minute + 24.0 * 3_600_000.0);
+    }
+
+    #[test]
+    fn a_point_saved_a_hair_below_midnight_does_not_break_the_curve() {
+        let mut cfg = starter();
+        cfg.points.as_mut().unwrap().push(pt(-1e-16, 2300.0, 30.0, "smooth"));
+        cfg.points.as_mut().unwrap().push(pt(0.0, 2300.0, 30.0, "smooth"));
+        for m in [0, 1, 299, 300, 720, 1439] {
+            assert!(evaluate(&cfg, &clock(m)).kelvin >= 1200, "minute {m}");
+        }
+        assert!(cfg.curve().iter().all(|p| p.t < 1440.0));
     }
 
     include!("schedule_parity.rs");

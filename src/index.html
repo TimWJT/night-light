@@ -4,7 +4,6 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Night Light</title>
-    <script>/*__STARTUP__*/</script>
     <style>/*__CSS__*/</style>
   </head>
   <body>
@@ -88,9 +87,7 @@
               value="100"
             /><output for="brightness" id="percent">100%</output></label
           >
-          <div class="row" aria-label="Effect">
-            <div class="seg end" id="effects"><button>Normal</button><button title="Grayscale in this window only">Grayscale</button></div>
-          </div>
+          <button id="pauseBtn" aria-controls="snooze" aria-expanded="false" title="Turn off for a set time">Pause ▾</button>
         </footer>
       </div>
       <section id="prefs" hidden>
@@ -136,14 +133,14 @@
             </div>
             <div class="resets" aria-live="polite">
               <button id="resetSchedule">Reset schedule</button
-              ><button id="resetColours">Reset colours</button>
+              ><button id="resetColours">Reset brightness</button>
             </div>
           </div>
           <div>
             <h2>Graph controls</h2>
             <div class="group">
               <div class="item">Add a point<span>Double-click</span></div>
-              <div class="item">Move a point<span>Drag</span></div>
+              <div class="item">Move point or flat<span>Drag</span></div>
               <div class="item">Remove a point<span>Right-click</span></div>
               <div class="item">Undo / Redo<span>Ctrl Z / Ctrl Y</span></div>
             </div>

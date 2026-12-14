@@ -31,15 +31,6 @@ const js = await build({
   write: false,
 });
 
-const startup = await build({
-  entryPoints: [join(here, 'src/startup.js')],
-  minify: true,
-  target: ['chrome110', 'firefox110', 'safari16'],
-  legalComments: 'none',
-  nodePaths,
-  write: false,
-});
-
 const css = await build({
   entryPoints: [join(here, 'src/app.css')],
   minify: true,
@@ -51,17 +42,15 @@ const css = await build({
 // string literal, so escaping it in a file that is loaded as a script would
 // corrupt any future `</script` appearing in a regex literal.
 const bundleJs = js.outputFiles[0].text;
-const bundleStartup = startup.outputFiles[0].text;
 const bundleCss = css.outputFiles[0].text;
 // Escape only the copies that get inlined into a <script> block, where a literal
 // `</script` would otherwise end the element early.
 const inlineJs = bundleJs.replace(/<\/script/gi, '<\\/script');
-const inlineStartup = bundleStartup.replace(/<\/script/gi, '<\\/script');
 const tpl = await readFile(join(here, 'src/index.html'), 'utf8');
 
 // Two shapes from one template:
 //
-//   index.html + startup.js + app.css + app.js -> what Tauri bundles. Keeping the script
+//   index.html + app.css + app.js -> what Tauri bundles. Keeping the script
 //     external lets the packaged app run under a strict `script-src 'self'`
 //     CSP, which matters for desktop security.
 //   dist-standalone/Night Light.html -> everything inlined, the standalone
@@ -70,16 +59,14 @@ const STANDALONE_CSP = `<meta http-equiv="Content-Security-Policy" content="defa
 
 const inlined = tpl
   .replace('<meta charset="utf-8">', `<meta charset="utf-8">\n${STANDALONE_CSP}`)
-  .replace('/*__STARTUP__*/', () => inlineStartup)
   .replace('/*__CSS__*/', () => bundleCss)
   .replace('/*__JS__*/', () => inlineJs);
 
 const external = tpl
-  .replace('<script>/*__STARTUP__*/</script>', '<script src="startup.js"></script>')
   .replace('<style>/*__CSS__*/</style>', '<link rel="stylesheet" href="app.css">')
   .replace('<script>/*__JS__*/</script>', '<script src="app.js" defer></script>');
 
-if ([external, inlined].some(html => /__(?:STARTUP|CSS|JS)__/.test(html))) {
+if ([external, inlined].some(html => /__(?:CSS|JS)__/.test(html))) {
   throw new Error('template markers changed — the build did not substitute');
 }
 
@@ -91,9 +78,8 @@ await mkdir(standaloneOut, { recursive: true });
 await writeFile(join(out, 'index.html'), external, 'utf8');
 await writeFile(join(out, 'app.css'), bundleCss, 'utf8');
 await writeFile(join(out, 'app.js'), bundleJs, 'utf8');
-await writeFile(join(out, 'startup.js'), bundleStartup, 'utf8');
 await writeFile(join(standaloneOut, OUT_NAME), inlined, 'utf8');
 
 const kb = (Buffer.byteLength(inlined, 'utf8') / 1024).toFixed(0);
-console.log(`built dist/  ->  index.html + startup.js + app.css + app.js (packaged app)`);
+console.log(`built dist/  ->  index.html + app.css + app.js (packaged app)`);
 console.log(`built dist-standalone/  ->  ${OUT_NAME} (${kb} KB standalone, zero network, not in the installer)`);

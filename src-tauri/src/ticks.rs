@@ -13,16 +13,16 @@
 // - After the webview goes away, unused memory is handed back to Windows.
 
 #[cfg(target_os = "windows")]
-pub use win::{start, webview_changed};
+pub use win::{set_idle, start, webview_changed};
 
 #[cfg(not(target_os = "windows"))]
-pub use fallback::{start, webview_changed};
+pub use fallback::{set_idle, start, webview_changed};
 
 #[cfg(target_os = "windows")]
 mod win {
     use crate::{reassert_tick, resumed, schedule_tick};
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime};
 
@@ -45,6 +45,7 @@ mod win {
     const WM_POWERBROADCAST: u32 = 0x0218;
     const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
     const WM_APP_WEBVIEW: u32 = 0x8000 + 1;
+    const WM_APP_IDLE: u32 = 0x8000 + 2;
     const PBT_APMRESUMESUSPEND: usize = 0x7;
     const PBT_APMRESUMEAUTOMATIC: usize = 0x12;
     const PBT_POWERSETTINGCHANGE: usize = 0x8013;
@@ -106,6 +107,8 @@ mod win {
 
     static HWND: AtomicIsize = AtomicIsize::new(0);
     static FOLLOW_UP: AtomicU8 = AtomicU8::new(0);
+    static ALIVE: AtomicBool = AtomicBool::new(false);
+    static IDLE: AtomicBool = AtomicBool::new(false);
     static LAST_SCHEDULE: Mutex<Option<SystemTime>> = Mutex::new(None);
 
     fn wide(s: &str) -> Vec<u16> {
@@ -167,14 +170,54 @@ mod win {
         }
     }
 
+    /// Safe from any thread: tells the timer window to suspend all timers and
+    /// trim memory while Night Light is turned off in the tray.
+    pub fn set_idle(idle: bool) {
+        let hwnd = HWND.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            // SAFETY: posting to our own window; harmless if it is gone.
+            unsafe { PostMessageW(hwnd, WM_APP_IDLE, idle as usize, 0) };
+        }
+    }
+
+    fn apply_idle(idle: bool) {
+        let hwnd = HWND.load(Ordering::SeqCst);
+        if hwnd == 0 {
+            return;
+        }
+        let sleep = idle && !ALIVE.load(Ordering::SeqCst);
+        IDLE.store(sleep, Ordering::SeqCst);
+        // SAFETY: our own window, on its own thread.
+        unsafe {
+            if sleep {
+                KillTimer(hwnd, T_SCHEDULE);
+                KillTimer(hwnd, T_REASSERT);
+                KillTimer(hwnd, T_FOLLOW_UP);
+                trim(hwnd);
+            } else {
+                SetTimer(hwnd, T_SCHEDULE, SCHEDULE_MS, std::ptr::null());
+                let ms = if ALIVE.load(Ordering::SeqCst) { REASSERT_OPEN_MS } else { REASSERT_TRAY_MS };
+                SetTimer(hwnd, T_REASSERT, ms, std::ptr::null());
+            }
+        }
+    }
+
     fn set_mode(alive: bool) {
+        ALIVE.store(alive, Ordering::SeqCst);
+        if alive {
+            IDLE.store(false, Ordering::SeqCst);
+        }
         let hwnd = HWND.load(Ordering::SeqCst);
         let ms = if alive { REASSERT_OPEN_MS } else { REASSERT_TRAY_MS };
         // SAFETY: our own window, on its own thread.
         unsafe {
-            SetTimer(hwnd, T_REASSERT, ms, std::ptr::null());
             if alive {
+                SetTimer(hwnd, T_SCHEDULE, SCHEDULE_MS, std::ptr::null());
+                SetTimer(hwnd, T_REASSERT, ms, std::ptr::null());
                 KillTimer(hwnd, T_TRIM);
+            } else if !IDLE.load(Ordering::SeqCst) {
+                SetTimer(hwnd, T_REASSERT, ms, std::ptr::null());
+                SetTimer(hwnd, T_TRIM, TRIM_DELAY_MS, std::ptr::null());
             } else {
                 SetTimer(hwnd, T_TRIM, TRIM_DELAY_MS, std::ptr::null());
             }
@@ -249,35 +292,45 @@ mod win {
                 set_mode(w != 0);
                 0
             }
+            WM_APP_IDLE => {
+                apply_idle(w != 0);
+                0
+            }
             WM_DISPLAYCHANGE => {
-                check_burst();
+                if !IDLE.load(Ordering::SeqCst) {
+                    check_burst();
+                }
                 0
             }
             WM_WTSSESSION_CHANGE => {
-                if matches!(w, WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_SESSION_LOGON) {
+                if !IDLE.load(Ordering::SeqCst)
+                    && matches!(w, WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_SESSION_LOGON)
+                {
                     check_burst();
                 }
                 0
             }
             WM_POWERBROADCAST => {
-                match w {
-                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => check_burst(),
-                    PBT_POWERSETTINGCHANGE if l != 0 => {
-                        // POWERBROADCAST_SETTING { GUID, DWORD DataLength, UCHAR Data[] }
-                        // SAFETY: Windows passes a valid struct for this message.
-                        let (guid, len, on) = unsafe {
-                            let p = l as *const u8;
-                            let guid = std::ptr::read_unaligned(p as *const Guid);
-                            let len = std::ptr::read_unaligned(p.add(16) as *const u32);
-                            let data = if len >= 4 { std::ptr::read_unaligned(p.add(20) as *const u32) } else { 0 };
-                            (guid, len, data)
-                        };
-                        // 1 = display on (0 off, 2 dimmed).
-                        if guid == GUID_CONSOLE_DISPLAY_STATE && len >= 4 && on == 1 {
-                            check_burst();
+                if !IDLE.load(Ordering::SeqCst) {
+                    match w {
+                        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => check_burst(),
+                        PBT_POWERSETTINGCHANGE if l != 0 => {
+                            // POWERBROADCAST_SETTING { GUID, DWORD DataLength, UCHAR Data[] }
+                            // SAFETY: Windows passes a valid struct for this message.
+                            let (guid, len, on) = unsafe {
+                                let p = l as *const u8;
+                                let guid = std::ptr::read_unaligned(p as *const Guid);
+                                let len = std::ptr::read_unaligned(p.add(16) as *const u32);
+                                let data = if len >= 4 { std::ptr::read_unaligned(p.add(20) as *const u32) } else { 0 };
+                                (guid, len, data)
+                            };
+                            // 1 = display on (0 off, 2 dimmed).
+                            if guid == GUID_CONSOLE_DISPLAY_STATE && len >= 4 && on == 1 {
+                                check_burst();
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
                 1
             }
@@ -311,4 +364,5 @@ mod fallback {
     }
 
     pub fn webview_changed(_alive: bool) {}
+    pub fn set_idle(_idle: bool) {}
 }

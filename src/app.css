@@ -19,12 +19,11 @@ body {
   margin: 0;
   background: #101116;
   height: 100vh;
+  overflow: hidden;
 }
 header,
 .row,
-.seg,
 button,
-.tools,
 label {
   display: flex;
   align-items: center;
@@ -60,15 +59,12 @@ svg {
   margin-left: auto;
 }
 button,
-select,
 input {
   font: inherit;
   color: inherit;
   min-width: 0;
 }
-button,
-select,
-input[type='time'] {
+button {
   border: none;
   background: var(--lift);
   padding: 0 13px;
@@ -80,8 +76,7 @@ input[type='time'] {
   justify-content: center;
   white-space: nowrap;
 }
-button:hover,
-select:hover {
+button:hover {
   background: #434554;
 }
 button:disabled {
@@ -89,28 +84,10 @@ button:disabled {
   cursor: default;
 }
 button:focus-visible,
-input:focus-visible,
-select:focus-visible {
+input:focus-visible {
   outline: 2px solid white;
   outline-offset: 2px;
 }
-.seg {
-  padding: 4px;
-  background: #111218;
-  border-radius: 12px;
-  gap: 2px;
-}
-.seg button {
-  background: transparent;
-  color: var(--mut);
-  height: 32px;
-  border-radius: 8px;
-  flex: 1;
-}
-.seg button:hover {
-  background: #313242;
-}
-.seg button.on,
 .primary {
   background: var(--a);
   color: #241918;
@@ -146,11 +123,6 @@ i:after {
   padding: 0;
   width: 36px;
   border-radius: 50%;
-}
-.del:hover {
-  background: #dc2626;
-  color: white;
-  filter: none;
 }
 
 header {
@@ -256,9 +228,6 @@ footer .row {
   font-weight: 500;
   font-size: 15px;
 }
-footer .seg {
-  min-width: 55%;
-}
 input[type='range'] {
   appearance: none;
   height: 32px;
@@ -296,10 +265,6 @@ input::-webkit-slider-thumb {
 footer.off {
   color: #abaeb9;
 }
-footer.off .seg button {
-  color: #acafbd;
-  background: #24252e;
-}
 footer.off input {
   filter: grayscale(1);
   cursor: default;
@@ -332,8 +297,8 @@ footer.off input {
   display: flex;
   flex-direction: column;
   height: 100%;
-  padding: 0 21px 16px;
-  overflow: auto;
+  padding: 0 22px 16px;
+  overflow: hidden;
 }
 header {
   padding: 11px 0;
@@ -365,8 +330,10 @@ header .icon {
   margin: 40px 19px 47px 52px;
   min-height: 112px;
 }
-.tick.odd {
-  display: none;
+@media (max-width: 560px) {
+  .tick.odd {
+    display: none;
+  }
 }
 .level {
   right: calc(100% + 14px);
@@ -384,7 +351,6 @@ footer label,
 footer .row {
   font-size: 14px;
 }
-footer .seg,
 input[type='range'] {
   width: 72%;
 }
@@ -445,19 +411,19 @@ button.item:hover {
 
 #home,
 #prefs {
-  padding: 0 15px 10px;
+  padding: 0 22px 16px;
 }
 header {
-  padding: 7px 0;
-  gap: 7px;
+  padding: 12px 0;
+  gap: 10px;
 }
 h1 {
-  font-size: 17px;
+  font-size: 20px;
 }
 
 #plot {
-  margin: 35px 19px 37px 51px;
-  min-height: 78px;
+  margin: 40px 24px 44px 60px;
+  min-height: 160px;
 }
 #clock,
 #tip {
@@ -476,13 +442,13 @@ h1 {
   top: calc(100% + 11px);
 }
 .dot:before {
-  height: 12px;
-  width: 12px;
-  border-width: 2px;
+  height: 14px;
+  width: 14px;
+  border-width: 2.5px;
 }
 .dot:is(:hover, :active, :focus-visible):before {
-  width: 15px;
-  height: 15px;
+  width: 18px;
+  height: 18px;
 }
 footer {
   flex-direction: row;
@@ -500,16 +466,6 @@ footer input[type='range'] {
 }
 footer .row {
   flex: 0 0 auto;
-}
-footer .seg {
-  width: auto;
-  padding: 3px;
-}
-footer .seg button {
-  font-size: 12px;
-  padding: 0 9px;
-  height: 30px;
-  flex: auto;
 }
 #prefs .columns {
   display: grid;
@@ -538,9 +494,6 @@ footer .seg button {
   height: 31px;
 }
 @media (max-width: 523px) {
-  footer .seg button {
-    padding: 0 6px;
-  }
   #prefs .columns {
     gap: 8px;
   }
@@ -562,19 +515,59 @@ footer .seg button {
   footer {
     gap: 6px;
   }
-  footer .seg button {
-    padding: 0 4px;
-  }
   #home {
     padding: 0 8px 8px;
   }
 }
+.plateau {
+  position: absolute;
+  height: 22px;
+  transform: translateY(-50%);
+  cursor: ns-resize;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+}
+.plateau span {
+  opacity: 0;
+  background: rgba(24, 25, 32, 0.9);
+  border: 1px solid var(--a);
+  color: var(--a);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  pointer-events: none;
+  transition: opacity 0.12s;
+  white-space: nowrap;
+}
+.plateau:hover span,
+.plateau.active span {
+  opacity: 1;
+}
+#plot.off .plateau {
+  pointer-events: none;
+}
+#pauseBtn {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12px;
+  border-radius: 9px;
+  flex: none;
+}
+#pauseBtn[aria-expanded='true'] {
+  background: var(--a);
+  color: #241918;
+}
 #snooze {
   position: absolute;
-  top: 45px;
-  right: 23px;
+  bottom: 48px;
+  right: 15px;
   z-index: 8;
   background: #252732;
+  border: 1px solid #393b4d;
   border-radius: 13px;
   padding: 14px;
   width: 235px;
@@ -678,8 +671,8 @@ footer label svg {
   background: #181920;
   width: 100%;
   height: 100%;
-  max-width: 500px;
-  max-height: 260px;
+  max-width: 750px;
+  max-height: 400px;
   overflow: hidden;
 }
 body {

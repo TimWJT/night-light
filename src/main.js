@@ -1,4 +1,3 @@
-import './startup.js';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { check } from '@tauri-apps/plugin-updater';
@@ -55,7 +54,7 @@ async function persist() {
     brightness: +id('brightness').value,
     enabled: enabled || resumeAt > 0,
     pauseUntil: resumeAt,
-    effect: effect ? 'grayscale' : 'normal',
+    effect: 'normal',
     keepOnClose: keep,
     closeToTray: closeTray,
   };
@@ -82,7 +81,6 @@ const $ = (s) => document.querySelector(s),
 
 let points = loadCurve(read),
   enabled = !!read('enabled', true),
-  effect = read('effect') === 'grayscale' ? 1 : 0,
   drag = null,
   historyStack = [],
   future = [],
@@ -117,10 +115,6 @@ function status() {
   id('power').setAttribute('aria-pressed', enabled);
   id('power').title =
     (enabled ? 'Turn Night Light off' : 'Turn Night Light on') + ' · Right-click for timed options';
-  [...id('effects').children].forEach((b, i) => {
-    b.classList.toggle('on', effect === i);
-    b.setAttribute('aria-pressed', effect === i);
-  });
 }
 // Equal vertical steps travel equal distances through RGB from red to white.
 let displayed = null,
@@ -128,7 +122,6 @@ let displayed = null,
 function tint(k) {
   cancelAnimationFrame(frame);
   const graph = id('graph');
-  id('home').style.filter = enabled && effect === 1 ? 'grayscale(1)' : '';
   if (native) {
     const from = displayed ?? k;
     const brightness = +id('brightness').value;
@@ -156,7 +149,7 @@ function tint(k) {
     start = displayed || target,
     begin = performance.now();
   const duration = drag ? 70 : 380;
-  graph.style.filter = (effect === 1 ? 'grayscale(1) ' : '') + 'url(#tint)';
+  graph.style.filter = 'url(#tint)';
   function animate(now) {
     const u = clamp((now - begin) / duration, 0, 1),
       mix = 1 - (1 - u) ** 3;
@@ -170,33 +163,150 @@ function tint(k) {
   }
   animate(begin);
 }
+function roundK(k) {
+  return Math.round(k / 50) * 50;
+}
+let svgEls = null;
+function ensureGraph() {
+  if (svgEls) return svgEls;
+  const g = id('graph');
+  g.innerHTML =
+    '<defs><linearGradient id="curveColor" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="0" y2="100"><stop offset="78%" stop-color="#ffb57e"/><stop offset="100%" stop-color="#ff4949"/></linearGradient></defs>' +
+    '<path id="gFill" fill="#392e2a"/>' +
+    '<path d="M0 0H1440M0 50H1440M0 100H1440M360 0V100M720 0V100M1080 0V100" vector-effect="non-scaling-stroke" stroke="#494046" stroke-dasharray="3 6"/>' +
+    '<path id="gNow" stroke="#b2a6a1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/>' +
+    '<path id="gStroke" fill="none" stroke="url(#curveColor)" stroke-width="3" vector-effect="non-scaling-stroke"/>' +
+    '<line id="gHi1" stroke="#ffffff" stroke-width="4.5" vector-effect="non-scaling-stroke" opacity="0.72" hidden/>' +
+    '<line id="gHi2" stroke="#ffffff" stroke-width="4.5" vector-effect="non-scaling-stroke" opacity="0.72" hidden/>';
+  const q = (sel) => g.querySelector?.(sel);
+  const fill = q('#gFill');
+  if (fill) {
+    svgEls = {
+      fill,
+      now: q('#gNow'),
+      stroke: q('#gStroke'),
+      hi1: q('#gHi1'),
+      hi2: q('#gHi2'),
+    };
+  }
+  return svgEls;
+}
+function setHiLine(el, x1, x2, py, visible) {
+  if (!el) return;
+  el.hidden = !visible;
+  if (!visible) return;
+  el.setAttribute('x1', x1);
+  el.setAttribute('x2', x2);
+  el.setAttribute('y1', py);
+  el.setAttribute('y2', py);
+}
 function draw() {
   status();
   const warmth = makeCurve(points);
   let path = '';
-  for (let i = 0; i <= 1440; i++) path += (i ? 'L' : 'M') + i + ' ' + y(warmth(i)).toFixed(2);
+  for (let i = 0; i <= 1440; i += 6) path += (i ? 'L' : 'M') + i + ' ' + y(warmth(i)).toFixed(2);
   const t = currentMinutes();
-  tint(drag?.changed ? drag.p.k : warmth(t));
+  const previewK = drag?.changed ? (drag.pair ? drag.pair[0].k : drag.p.k) : warmth(t);
+  tint(previewK);
   persist();
-  id('graph').innerHTML =
-    '<defs><linearGradient id="curveColor" gradientUnits="userSpaceOnUse" x1="0" x2="0" y1="0" y2="100"><stop offset="78%" stop-color="#ffb57e"/><stop offset="100%" stop-color="#ff4949"/></linearGradient></defs><path d="' +
-    path +
-    'V100H0Z" fill="#392e2a"/><path d="M0 0H1440M0 50H1440M0 100H1440M360 0V100M720 0V100M1080 0V100" vector-effect="non-scaling-stroke" stroke="#494046" stroke-dasharray="3 6"/><path d="M' +
-    t +
-    ' 0v100" stroke="#b2a6a1" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"/><path d="' +
-    path +
-    '" fill="none" stroke="url(#curveColor)" stroke-width="3" vector-effect="non-scaling-stroke"/>';
+  const els = ensureGraph();
+  if (els) {
+    els.fill.setAttribute('d', path + 'V100H0Z');
+    els.now.setAttribute('d', 'M' + t + ' 0v100');
+    els.stroke.setAttribute('d', path);
+    if (drag?.pair) {
+      const [p1, p2] = drag.pair;
+      const py = y(p1.k).toFixed(2);
+      if (p2.t > p1.t) {
+        setHiLine(els.hi1, p1.t, p2.t, py, true);
+        setHiLine(els.hi2, 0, 0, py, false);
+      } else {
+        setHiLine(els.hi1, p1.t, 1440, py, true);
+        setHiLine(els.hi2, 0, p2.t, py, true);
+      }
+    } else {
+      setHiLine(els.hi1, 0, 0, 0, false);
+      setHiLine(els.hi2, 0, 0, 0, false);
+    }
+  }
   for (const b of document.querySelectorAll('.dot')) {
     const p = b.point;
     b.style.left = x(p.t) + '%';
     b.style.top = y(p.k) + '%';
-    b.setAttribute('aria-label', clock(p.t) + ' ' + nameOf(p.k));
+    b.setAttribute('aria-label', clock(p.t) + ' ' + roundK(p.k) + 'K ' + nameOf(p.k));
+  }
+  if (drag?.pair) {
+    const py = y(drag.pair[0].k) + '%';
+    const label = '↕ ' + roundK(drag.pair[0].k) + 'K';
+    for (const el of document.querySelectorAll('.plateau.active')) {
+      el.style.top = py;
+      if (el.firstChild) el.firstChild.textContent = label;
+    }
+  } else {
+    updatePlateaus();
   }
 }
 function show(p) {
   tip.hidden = false;
-  tip.textContent = clock(p.t);
-  tip.style.left = x(p.t) + '%';
+  tip.textContent = clock(p.t) + ' · ' + roundK(p.k) + 'K';
+  tip.style.left = clamp(x(p.t), 12, 88) + '%';
+}
+function showPlateau(p1, p2) {
+  tip.hidden = false;
+  tip.textContent = clock(p1.t) + '–' + clock(p2.t) + ' · ' + roundK(p1.k) + 'K';
+  tip.style.left = '50%';
+}
+function updatePlateaus() {
+  for (const el of document.querySelectorAll('.plateau')) el.remove();
+  if (points.length < 2) return;
+  const n = points.length;
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    const p1 = points[i],
+      p2 = points[j];
+    if (Math.abs(p1.k - p2.k) > 150) continue;
+    const py = y((p1.k + p2.k) / 2);
+    const wraps = p2.t < p1.t;
+    const chunks = wraps
+      ? [
+          { l: x(p1.t), w: 100 - x(p1.t) },
+          { l: 0, w: x(p2.t) },
+        ]
+      : [{ l: x(p1.t), w: x(p2.t) - x(p1.t) }];
+    const active = drag?.pair?.[0] === p1 && drag?.pair?.[1] === p2;
+    chunks.forEach((ch, ci) => {
+      if (ch.w < 5) return;
+      const hit = document.createElement('div');
+      hit.className = 'plateau' + (active ? ' active' : '');
+      hit.style.left = ch.l + 1.5 + '%';
+      hit.style.width = Math.max(0, ch.w - 3) + '%';
+      hit.style.top = py + '%';
+      if (ci === 0 || ch.w > 18) {
+        const pill = document.createElement('span');
+        pill.textContent = '↕ ' + roundK(p1.k) + 'K';
+        hit.append(pill);
+      }
+      hit.onpointerdown = (e) => {
+        if (e.button !== 0 || drag || !enabled) return;
+        e.preventDefault();
+        plot.setPointerCapture(e.pointerId);
+        hit.classList.toggle('active', true);
+        drag = {
+          pair: [p1, p2],
+          id: e.pointerId,
+          y: e.clientY,
+          k1: p1.k,
+          k2: p2.k,
+          k: (p1.k + p2.k) / 2,
+        };
+        showPlateau(p1, p2);
+        draw();
+      };
+      hit.onpointercancel = cancelDrag;
+      hit.onpointerup = endDrag;
+      id('marks').append(hit);
+    });
+  }
 }
 function rebuild() {
   points.sort((a, b) => a.t - b.t);
@@ -232,19 +342,12 @@ function rebuild() {
     b.onpointerdown = (e) => {
       if (e.button !== 0 || drag) return;
       e.preventDefault();
-      b.setPointerCapture(e.pointerId);
+      plot.setPointerCapture(e.pointerId);
       drag = { p, id: e.pointerId, x: e.clientX, y: e.clientY, t: p.t, k: p.k };
       show(p);
     };
     b.onpointercancel = cancelDrag;
-    b.onpointerup = (e) => {
-      if (drag?.id !== e.pointerId) return;
-      plot.onpointermove(e);
-      drag = null;
-      tip.hidden = true;
-      draw();
-    };
-    b.onlostpointercapture = cancelDrag;
+    b.onpointerup = endDrag;
     b.onkeydown = (e) => {
       if (['Delete', 'Backspace'].includes(e.key)) {
         e.preventDefault();
@@ -273,18 +376,47 @@ function move(p, t, k) {
   draw();
   show(p);
 }
+function endDrag(e) {
+  if (drag?.id !== e.pointerId) return;
+  plot.onpointermove(e);
+  drag = null;
+  tip.hidden = true;
+  draw();
+}
 function cancelDrag() {
   if (!drag) return;
   if (drag.changed) {
-    Object.assign(drag.p, { t: drag.t, k: drag.k });
+    if (drag.pair) {
+      drag.pair[0].k = drag.k1;
+      drag.pair[1].k = drag.k2;
+    } else {
+      Object.assign(drag.p, { t: drag.t, k: drag.k });
+    }
     historyStack.pop();
   }
   drag = null;
   tip.hidden = true;
   draw();
 }
+plot.onpointerup = endDrag;
+plot.onpointercancel = cancelDrag;
+plot.onlostpointercapture = cancelDrag;
 plot.onpointermove = (e) => {
   if (!drag || drag.id !== e.pointerId) return;
+  if (drag.pair) {
+    const dy = e.clientY - drag.y;
+    if (!drag.changed) {
+      if (!dy) return;
+      save();
+      drag.changed = true;
+    }
+    const nextK = clamp(drag.k - (5300 * dy) / plot.clientHeight, 1200, 6500);
+    drag.pair[0].k = nextK;
+    drag.pair[1].k = nextK;
+    draw();
+    showPlateau(drag.pair[0], drag.pair[1]);
+    return;
+  }
   const dx = e.clientX - drag.x,
     dy = e.clientY - drag.y;
   if (!drag.changed) {
@@ -367,6 +499,7 @@ document.onkeydown = (e) => {
     travel(key === 'y' || e.shiftKey);
   }
 };
+let autostartLoaded = false;
 function settings(open) {
   advanced(false);
   cancelReset();
@@ -374,6 +507,14 @@ function settings(open) {
   id('home').hidden = open;
   id('prefs').hidden = !open;
   id(open ? 'back' : 'settings').focus({ preventScroll: true });
+  if (open && native && !autostartLoaded) {
+    autostartLoaded = true;
+    invoke('get_autostart')
+      .then((on) => setSwitch('startup', on))
+      .catch(() => {
+        id('startup').disabled = true;
+      });
+  }
 }
 async function dismiss() {
   cancelReset();
@@ -498,35 +639,45 @@ for (const key of ['resetSchedule', 'resetColours']) {
       rebuild();
       restores.set(key, () => travel(false));
     } else {
-      const colour = effect,
-        brightness = id('brightness').value;
-      effect = 0;
+      const brightness = id('brightness').value;
       id('brightness').value = 100;
       id('brightness').oninput();
       draw();
       restores.set(key, () => {
-        effect = colour;
         id('brightness').value = brightness;
         id('brightness').oninput();
         draw();
       });
     }
     button.dataset.phase = 'undo';
-    button.textContent = isSchedule ? '↶ Undo schedule reset' : '↶ Undo colour reset';
+    button.textContent = isSchedule ? '↶ Undo schedule reset' : '↶ Undo brightness reset';
   };
 }
 const power = id('power'),
+  pauseBtn = id('pauseBtn'),
   menu = id('snooze'),
   hours = id('hours');
-let resumeAt = 0;
+let resumeAt = 0,
+  resumeTimer;
 function hideMenu() {
   menu.hidden = true;
   power.setAttribute('aria-expanded', 'false');
+  pauseBtn?.setAttribute('aria-expanded', 'false');
 }
-function setPower(on, end = 0) {
+function openMenu(trigger, focusFirst) {
+  if (!menu.hidden) return hideMenu();
+  hours.value = '';
+  hours.setCustomValidity('');
+  menu.hidden = false;
+  trigger.setAttribute('aria-expanded', 'true');
+  if (focusFirst) menu.querySelector('button')?.focus();
+}
+function setPower(on, end = 0, silent = false) {
   hideMenu();
   enabled = on;
   resumeAt = end;
+  clearInterval(resumeTimer);
+  resumeTimer = end ? setInterval(checkResume, 1000) : null;
   id('until').hidden = !end;
   if (end) {
     const d = new Date(end),
@@ -538,27 +689,23 @@ function setPower(on, end = 0) {
     id('until').textContent = 'Off until ' + day + clock(currentMinutes(d));
     id('until').title = d.toLocaleString();
   }
-  draw();
+  if (!silent) draw();
 }
 click('power', () => setPower(!enabled));
+if (pauseBtn) pauseBtn.onclick = () => openMenu(pauseBtn, false);
 power.oncontextmenu = (e) => {
   e.preventDefault();
-  if (!menu.hidden) return hideMenu();
-  hours.value = '';
-  hours.setCustomValidity('');
-  menu.hidden = false;
-  power.setAttribute('aria-expanded', 'true');
-  if (e.button !== 2) menu.querySelector('button').focus();
+  openMenu(power, e.button !== 2);
 };
 document.addEventListener(
   'pointerdown',
   (e) => {
-    if (!menu.contains(e.target) && !power.contains(e.target)) hideMenu();
+    if (!menu.contains(e.target) && !power.contains(e.target) && !pauseBtn?.contains(e.target)) hideMenu();
   },
   true,
 );
 document.addEventListener('focusin', (e) => {
-  if (!menu.contains(e.target) && e.target !== power) hideMenu();
+  if (!menu.contains(e.target) && e.target !== power && e.target !== pauseBtn) hideMenu();
 });
 function turnOff(h) {
   const end = Date.now() + Math.round(h * 3600000);
@@ -579,14 +726,16 @@ menu.onsubmit = (e) => {
 function checkResume() {
   if (resumeAt && Date.now() >= resumeAt) setPower(true);
 }
-setInterval(checkResume, 1000);
 document.addEventListener('visibilitychange', checkResume);
 window.addEventListener('focus', checkResume);
-id('brightness').oninput = (e) => {
-  clearReset('resetColours');
+function syncBrightnessUi() {
   const b = id('brightness');
   b.style.setProperty('--pct', (b.value - 20) * 1.25 + '%');
   id('percent').textContent = b.title = b.value + '%';
+}
+id('brightness').oninput = (e) => {
+  clearReset('resetColours');
+  syncBrightnessUi();
   if (e) {
     sliding = true;
     clearTimeout(slideTimeout);
@@ -599,46 +748,53 @@ window.addEventListener('blur', () => {
   cancelDrag();
   finishSlider();
 });
-[...id('effects').children].forEach(
-  (b, i) =>
-    (b.onclick = () => {
-      clearReset('resetColours');
-      effect = i;
-      draw();
-    }),
-);
 
+function followTray({ enabled: on, pauseUntil }) {
+  const end = pauseUntil > Date.now() ? pauseUntil : 0;
+  setPower(!!on && !end, end);
+}
 async function boot() {
+  // The app's schedule.json (which the tray menu also changes) is the saved
+  // copy; localStorage only stands in for it in the browser build.
+  let from = read;
+  if (native) {
+    try {
+      const saved = await invoke('get_schedule');
+      if (saved) {
+        from = (key, fallback) => saved[key] ?? read(key, fallback);
+        points = loadCurve(from);
+        enabled = !!from('enabled', true);
+        keep = !!from('keepOnClose', false);
+        closeTray = !!from('closeToTray', true);
+      }
+    } catch {}
+  }
   setSwitch('keep', keep);
   setSwitch('updates', updates);
   setSwitch('closeTray', closeTray);
-  id('brightness').value = clamp(Number(read('brightness', 100)) || 100, 20, 100);
-  const end = Number(read('pauseUntil', 0));
+  id('brightness').value = clamp(Number(from('brightness', 100)) || 100, 20, 100);
+  const end = Number(from('pauseUntil', 0));
   const paused = Number.isFinite(new Date(end).getTime()) && end > Date.now();
   if (paused) {
     enabled = false;
     resumeAt = end;
   }
+  setPower(enabled, resumeAt, true);
+  syncBrightnessUi();
   rebuild();
-  setPower(enabled, resumeAt);
-  id('brightness').oninput();
   if (native) {
     listen('schedule-tick', () => {
       checkResume();
       if (!drag) draw();
     });
     listen('gamma-status', (e) => output.status(e.payload));
-    try {
-      setSwitch('startup', await invoke('get_autostart'));
-    } catch {
-      id('startup').disabled = true;
-    }
-    if (updates) checkUpdates(true);
+    listen('schedule-changed', (e) => followTray(e.payload));
+    if (updates) setTimeout(() => checkUpdates(true), 4000);
   } else {
     for (const key of ['startup', 'closeTray', 'more', 'dismiss', 'closePrefs']) id(key).hidden = true;
+    setInterval(() => {
+      if (!drag) draw();
+    }, 10000);
   }
-  setInterval(() => {
-    if (!drag) draw();
-  }, 10000);
 }
 boot();

@@ -29,7 +29,7 @@ mod schedule;
 mod ticks;
 
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{Emitter, Manager, RunEvent, State};
 
@@ -628,12 +628,14 @@ impl<B: DisplayBackend> GammaController<B> {
         ramp
     }
 
-    pub fn display_labels(&self) -> Vec<String> {
-        self.backend.displays().into_iter().map(|d| d.label).collect()
-    }
-
     pub fn set_keep_on_exit(&self, keep: bool) {
         self.keep_on_exit.store(keep, Ordering::SeqCst);
+    }
+
+    /// True when warmth is off and every display has its baseline back.
+    pub fn is_clean_off(&self) -> bool {
+        let inner = self.lock();
+        !inner.dirty && inner.active_request.is_none()
     }
 
     /// A sequence number newer than any write so far (for the tray schedule).
@@ -1049,6 +1051,91 @@ fn persist_schedule(engine: &Engine) -> Result<(), String> {
 }
 static ENGINE: OnceLock<Engine> = OnceLock::new();
 
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+/// The tray menu's on/off item; its text follows the schedule.
+static TRAY_POWER: OnceLock<tauri::menu::MenuItem<tauri::Wry>> = OnceLock::new();
+
+fn power_label(cfg: Option<&schedule::ScheduleConfig>) -> &'static str {
+    match cfg {
+        Some(c) if !c.enabled => "Turn on",
+        Some(c) if c.pause_until > now_ms() => "Resume now",
+        _ => "Turn off",
+    }
+}
+
+fn refresh_tray(cfg: Option<&schedule::ScheduleConfig>) {
+    if let Some(item) = TRAY_POWER.get() {
+        let _ = item.set_text(power_label(cfg));
+    }
+}
+
+/// A tray menu action. `schedule.json` is the one saved copy of the settings:
+/// the change goes there, and an open panel is told so it shows the same.
+fn tray_action(app: &tauri::AppHandle, action: &str) {
+    let Some(engine) = ENGINE.get() else { return };
+    let cfg = {
+        let mut guard = engine.cfg.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = guard.get_or_insert_with(schedule::ScheduleConfig::default);
+        let now = now_ms();
+        match action {
+            "power" => {
+                // Matches the panel's power button: off when on, on (and unpaused) otherwise.
+                cfg.enabled = !(cfg.enabled && cfg.pause_until <= now);
+                cfg.pause_until = 0.0;
+            }
+            "pause_hour" => {
+                cfg.enabled = true;
+                cfg.pause_until = now + 3_600_000.0;
+            }
+            "pause_morning" => {
+                cfg.enabled = true;
+                cfg.pause_until = schedule::next_morning(cfg, &schedule::system_clock());
+            }
+            _ => return,
+        }
+        cfg.clone()
+    };
+    refresh_tray(Some(&cfg));
+    if WEBVIEW_ALIVE.load(Ordering::SeqCst) {
+        let _ = app.emit("schedule-changed", &cfg);
+    } else {
+        run_engine(true);
+    }
+    std::thread::spawn(move || {
+        let _ = persist_schedule(engine);
+    });
+}
+
+/// When the panel was last closed by losing focus (epoch ms). The tray click
+/// that took the focus must not reopen it straight away.
+static LAST_DISMISS: AtomicU64 = AtomicU64::new(0);
+
+/// Closes the panel to the tray, whatever the close-to-tray setting says.
+fn dismiss_panel(window: &tauri::WebviewWindow) {
+    LAST_DISMISS.store(now_ms() as u64, Ordering::SeqCst);
+    let _ = window.destroy();
+}
+
+/// Left-clicking the tray icon opens the panel, or closes it if it is open.
+fn toggle_panel(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        if window.is_visible().unwrap_or(false) {
+            dismiss_panel(&window);
+            return;
+        }
+    }
+    if (now_ms() as u64).saturating_sub(LAST_DISMISS.load(Ordering::SeqCst)) < 600 {
+        return;
+    }
+    show_main_window(app);
+}
+
 /// Applies the schedule from Rust when no webview is driving the display.
 /// `force` rewrites even if the target is unchanged (the page may have left a
 /// preview on screen).
@@ -1073,6 +1160,25 @@ fn run_engine(force: bool) {
     if !res.stale {
         *last = Some(key);
     }
+    drop(last);
+    refresh_tray(Some(&cfg));
+    sync_idle();
+}
+
+/// Suspends background timers and trims memory when Night Light is turned off
+/// indefinitely in the tray and every display is restored.
+fn sync_idle() {
+    if WEBVIEW_ALIVE.load(Ordering::SeqCst) {
+        ticks::set_idle(false);
+        return;
+    }
+    let off = ENGINE
+        .get()
+        .and_then(|e| e.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        .map(|c| !c.enabled && c.pause_until == 0.0)
+        .unwrap_or(false);
+    let clean = CONTROLLER.get().map_or(false, |ctl| ctl.is_clean_off());
+    ticks::set_idle(off && clean);
 }
 
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
@@ -1099,6 +1205,7 @@ pub(crate) fn reassert_tick() {
             let _ = app.emit("gamma-status", status);
         }
     }
+    sync_idle();
 }
 
 /// After a resume, unlock or display change: failed displays are retried
@@ -1120,12 +1227,18 @@ fn reveal(window: &tauri::WebviewWindow) {
     if let Some(monitor) = monitor {
         let area = monitor.work_area();
         let scale = monitor.scale_factor();
+        // The window's logical size, so it lands right on a monitor with a different scale.
+        let own = window.scale_factor().unwrap_or(1.0);
+        let (w, h) = window
+            .outer_size()
+            .map(|s| (s.width as f64 / own, s.height as f64 / own))
+            .unwrap_or((750.0, 400.0));
         let offset = |available: u32, logical: f64| {
             available.saturating_sub(((logical + 12.0) * scale).round() as u32) as i32
         };
         let _ = window.set_position(tauri::PhysicalPosition::new(
-            area.position.x + offset(area.size.width, 500.0),
-            area.position.y + offset(area.size.height, 260.0),
+            area.position.x + offset(area.size.width, w),
+            area.position.y + offset(area.size.height, h),
         ));
     }
     let _ = window.show();
@@ -1142,7 +1255,14 @@ fn build_main_window(app: &tauri::AppHandle, visible: bool) -> tauri::Result<()>
         .cloned()
         .ok_or_else(|| tauri::Error::WindowNotFound)?;
     WEBVIEW_ALIVE.store(true, Ordering::SeqCst);
-    let built = tauri::WebviewWindowBuilder::from_config(app, &config)?.visible(false).build();
+    let mut builder = tauri::WebviewWindowBuilder::from_config(app, &config)?.visible(false);
+    #[cfg(target_os = "windows")]
+    {
+        builder = builder.additional_browser_args(
+            "--disable-background-networking --disable-component-update --disable-extensions --disable-sync --no-pings --disable-features=msSmartScreenProtection,msWebOOUI,msPdfOOUI,Translate,OptimizationHints",
+        );
+    }
+    let built = builder.build();
     match &built {
         Ok(window) => {
             ticks::webview_changed(true);
@@ -1188,14 +1308,6 @@ impl Drop for ExitGuard {
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-async fn list_displays(ctl: State<'_, Arc<Controller>>) -> Result<Vec<String>, String> {
-    let ctl = ctl.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || ctl.display_labels())
-        .await
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 async fn apply_display_gamma(
     kelvin: u32,
     brightness: f64,
@@ -1222,12 +1334,6 @@ async fn restore_display_gamma(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn set_keep_gamma_on_exit(keep: bool, ctl: State<'_, Arc<Controller>>) -> bool {
-    ctl.set_keep_on_exit(keep);
-    keep
-}
-
 /// The page sends its schedule settings whenever they change; saved so a
 /// sign-in start can run the schedule without building a webview.
 #[tauri::command]
@@ -1239,8 +1345,11 @@ async fn set_schedule(
     ctl.set_keep_on_exit(config.keep_on_close);
     CLOSE_TO_TRAY.store(config.close_to_tray, Ordering::SeqCst);
     if let Some(engine) = ENGINE.get() {
+        refresh_tray(Some(&config));
         *engine.cfg.lock().unwrap_or_else(|e| e.into_inner()) = Some(config);
-        persist_schedule(engine)?;
+        tauri::async_runtime::spawn_blocking(move || persist_schedule(engine))
+            .await
+            .map_err(|e| e.to_string())??;
     }
     if DESTROY_AFTER_PUSH.swap(false, Ordering::SeqCst) {
         if let Some(window) = app.get_webview_window("main") {
@@ -1252,10 +1361,11 @@ async fn set_schedule(
     Ok(())
 }
 
+/// The saved settings, which the page starts from (it only keeps its own copy
+/// for the browser build).
 #[tauri::command]
-fn set_close_to_tray(on: bool) -> bool {
-    CLOSE_TO_TRAY.store(on, Ordering::SeqCst);
-    on
+fn get_schedule() -> Option<schedule::ScheduleConfig> {
+    ENGINE.get().and_then(|e| e.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
 #[tauri::command]
@@ -1303,6 +1413,19 @@ fn main() {
                     ctl.shutdown();
                 }
             }
+            // Like a tray flyout, clicking elsewhere closes the panel. The pause
+            // lets the page save on blur and ignores focus that only flickers.
+            tauri::WindowEvent::Focused(false) if window.label() == "main" => {
+                let app = window.app_handle().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if let Some(w) = app.get_webview_window("main") {
+                        if w.is_visible().unwrap_or(false) && !w.is_focused().unwrap_or(true) {
+                            dismiss_panel(&w);
+                        }
+                    }
+                });
+            }
             tauri::WindowEvent::Destroyed if window.label() == "main" => {
                 WEBVIEW_ALIVE.store(false, Ordering::SeqCst);
                 ticks::webview_changed(false);
@@ -1319,15 +1442,25 @@ fn main() {
                 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
                 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
                 let open = MenuItem::with_id(app, "open", "Open Night Light", true, None::<&str>)?;
+                let power = MenuItem::with_id(app, "power", "Turn off", true, None::<&str>)?;
+                let hour = MenuItem::with_id(app, "pause_hour", "Pause for 1 hour", true, None::<&str>)?;
+                let morning =
+                    MenuItem::with_id(app, "pause_morning", "Pause until morning", true, None::<&str>)?;
                 let sep = PredefinedMenuItem::separator(app)?;
+                let sep2 = PredefinedMenuItem::separator(app)?;
                 let quit = MenuItem::with_id(app, "quit", "Quit Night Light", true, None::<&str>)?;
-                let menu = Menu::with_items(app, &[&open, &sep, &quit])?;
+                let menu =
+                    Menu::with_items(app, &[&open, &sep, &power, &hour, &morning, &sep2, &quit])?;
+                let _ = TRAY_POWER.set(power);
                 let mut tray = TrayIconBuilder::with_id("main")
                     .tooltip("Night Light")
                     .menu(&menu)
                     .show_menu_on_left_click(false)
                     .on_menu_event(|app, event| match event.id.as_ref() {
                         "open" => show_main_window(app),
+                        "power" | "pause_hour" | "pause_morning" => {
+                            tray_action(app, event.id.as_ref())
+                        }
                         // Exit runs `RunEvent::Exit`, which restores the displays
                         // unless "keep warmth after quitting" is on.
                         "quit" => app.exit(0),
@@ -1340,7 +1473,7 @@ fn main() {
                             ..
                         } = event
                         {
-                            show_main_window(tray.app_handle());
+                            toggle_panel(tray.app_handle());
                         }
                     });
                 if let Some(icon) = app.default_window_icon() {
@@ -1374,6 +1507,7 @@ fn main() {
                 ctl.set_keep_on_exit(cfg.keep_on_close);
                 CLOSE_TO_TRAY.store(cfg.close_to_tray, Ordering::SeqCst);
             }
+            refresh_tray(saved.as_ref());
             let have_saved = saved.is_some();
             let _ = ENGINE.set(Engine {
                 persisted: Mutex::new(saved.clone()),
@@ -1391,16 +1525,15 @@ fn main() {
                 build_main_window(app.handle(), !start_hidden)?;
             }
             ticks::start(WEBVIEW_ALIVE.load(Ordering::SeqCst))?;
+            sync_idle();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             close_panel,
-            list_displays,
             apply_display_gamma,
             restore_display_gamma,
-            set_keep_gamma_on_exit,
-            set_close_to_tray,
             set_schedule,
+            get_schedule,
             get_autostart,
             set_autostart
         ])

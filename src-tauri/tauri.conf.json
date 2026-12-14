@@ -20,8 +20,8 @@
         "label": "main",
         "create": false,
         "title": "Night Light",
-        "width": 500,
-        "height": 260,
+        "width": 750,
+        "height": 400,
         "resizable": false,
         "decorations": false,
         "skipTaskbar": true

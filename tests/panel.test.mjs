@@ -6,7 +6,7 @@ import * as curve from '../src/curve.js';
 import * as output from '../src/output.js';
 
 // Exercise the real event handlers with a deterministic clock and a recording IPC boundary.
-function panel() {
+function panel(saved = null) {
   const elements = new Map(),
     calls = [],
     listeners = {},
@@ -42,6 +42,7 @@ function panel() {
       setPointerCapture() {},
       focus() {},
       append() {},
+      remove() {},
       addEventListener() {},
       querySelectorAll: () => [],
       clientWidth: 400,
@@ -55,11 +56,14 @@ function panel() {
   }
   const id = (name) => get('#' + name);
   id('snooze').hidden = true;
-  id('effects').children = [element(), element()];
   id('resetSchedule').textContent = 'Reset schedule';
-  id('resetColours').textContent = 'Reset colours';
-  const nodes = [];
-  id('marks').append = (b) => nodes.push(b);
+  id('resetColours').textContent = 'Reset brightness';
+  const nodes = [],
+    plateaus = [];
+  id('marks').append = (b) => {
+    if (b.className?.includes('plateau')) plateaus.push(b);
+    else nodes.push(b);
+  };
   const sandbox = {
     ...curve,
     ...output,
@@ -77,6 +81,7 @@ function panel() {
     },
     invoke: async (cmd, args) => {
       calls.push({ cmd, args });
+      if (cmd === 'get_schedule') return saved;
       return { applied: true, displaysTotal: 1, displaysUpdated: 1 };
     },
     listen: (name, fn) => (listeners[name] = fn),
@@ -84,6 +89,10 @@ function panel() {
     cancelAnimationFrame() {},
     setInterval(fn, ms) {
       if (ms === 1000) listeners.tick = fn;
+      return fn;
+    },
+    clearInterval(fn) {
+      if (listeners.tick === fn) listeners.tick = null;
     },
     setTimeout(fn, ms) {
       const t = { fn, at: now + ms };
@@ -107,9 +116,9 @@ function panel() {
         t.done = true;
         t.fn();
       }
-    listeners.tick();
+    listeners.tick?.();
   }
-  return { id, nodes, calls, advance, listeners, run: (code) => vm.runInContext(code, context) };
+  return { id, nodes, plateaus, calls, advance, listeners, run: (code) => vm.runInContext(code, context) };
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 test('cancel and release respect pointer ownership and only committed edits reach the tray', async () => {
@@ -178,12 +187,52 @@ test('reset confirmation expires at 2500 ms and both reset actions can be revers
   reset.onclick();
   assert.equal(run('points.length'), 4);
   id('brightness').value = 52;
-  id('effects').children[1].onclick();
   const colours = id('resetColours');
   colours.onclick();
   colours.onclick();
-  assert.equal(run('effect'), 0);
+  assert.equal(id('brightness').value, 100);
   colours.onclick();
-  assert.equal(run('effect'), 1);
   assert.equal(id('brightness').value, 52);
+});
+test('the saved schedule.json wins over the page copy, and tray changes show at once', async () => {
+  const saved = {
+    mode: 'curve',
+    points: [
+      { t: 120, k: 2000 },
+      { t: 600, k: 6500 },
+    ],
+    brightness: 64,
+    enabled: true,
+    pauseUntil: 1700003600000,
+    keepOnClose: true,
+    closeToTray: false,
+  };
+  const { id, run, listeners } = panel(saved);
+  await settle();
+  assert.equal(run('points.length'), 2);
+  assert.equal(id('brightness').value, 64);
+  assert.equal(run('enabled'), false);
+  assert.equal(run('resumeAt'), 1700003600000);
+  assert.equal(run('keep'), true);
+  assert.equal(run('closeTray'), false);
+  listeners['schedule-changed']({ payload: { enabled: true, pauseUntil: 0 } });
+  assert.equal(run('enabled'), true);
+  assert.equal(run('resumeAt'), 0);
+  listeners['schedule-changed']({ payload: { enabled: false, pauseUntil: 0 } });
+  assert.equal(run('enabled'), false);
+  assert.equal(run('resumeAt'), 0);
+});
+test('dragging a flat plateau moves both endpoints together and cancel restores both', async () => {
+  const { id, plateaus, run } = panel();
+  await settle();
+  // Default schedule has day plateau (points[1]=09:00 6500K, points[2]=16:00 6500K) first.
+  const day = plateaus[0];
+  const start = { button: 0, pointerId: 7, clientX: 200, clientY: 10, preventDefault() {} };
+  day.onpointerdown(start);
+  id('plot').onpointermove({ ...start, clientY: 30 });
+  assert.equal(run('points[1].k'), run('points[2].k'));
+  assert.ok(run('points[1].k') < 6000);
+  day.onpointercancel();
+  assert.equal(run('points[1].k'), 6500);
+  assert.equal(run('points[2].k'), 6500);
 });

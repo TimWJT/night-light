@@ -90,10 +90,13 @@ const T_UPDATE: usize = 5;
 const T_SLIDE: usize = 6;
 const WM_APP_GAMMA: u32 = WM_APP + 10;
 const WM_APP_UPDATE: u32 = WM_APP + 11;
+const WM_APP_INSTALL: u32 = WM_APP + 12;
 
 static HWND_PANEL: AtomicIsize = AtomicIsize::new(0);
 static UPDATE_RESULT: Mutex<Option<Result<Option<String>, String>>> = Mutex::new(None);
 static AUTO_CHECKED: AtomicBool = AtomicBool::new(false);
+/// Why the last install attempt failed (a success quits the app instead).
+static INSTALL_RESULT: Mutex<Option<update::Failure>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct R {
@@ -363,7 +366,8 @@ pub fn open() {
             crate::log(&format!("dot0 {} {}", (x_of(p0.t) * s).round(), (y_of(p0.k) * s).round()));
         }
         crate::log(&format!("panel: shown {w}x{h} at {x},{y} dpi {dpi} visible={}", IsWindowVisible(hwnd).as_bool()));
-        if cfg().update_on_start && !AUTO_CHECKED.swap(true, Ordering::SeqCst) {
+        // Only installed copies check by themselves (not dev builds or copied exes).
+        if cfg().update_on_start && !AUTO_CHECKED.swap(true, Ordering::SeqCst) && update::installed() {
             SetTimer(Some(hwnd), T_UPDATE, 4000, None);
         }
     }
@@ -1121,8 +1125,7 @@ impl Panel {
             return;
         }
         if self.ui.update.is_some() && !automatic {
-            // Installing the signed update is Phase 5; until then, the release page.
-            defer(Deferred::OpenUrl(update::RELEASES_PAGE));
+            self.install();
             return;
         }
         self.ui.checking = true;
@@ -1135,6 +1138,52 @@ impl Panel {
                 let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_UPDATE, WPARAM(automatic as usize), LPARAM(0));
             }
         });
+        self.invalidate();
+    }
+
+    /// "Install version x": download the signed installer, check it, run it and quit. A copy that
+    /// was not installed, or a release without a signed `NightLight-*` installer, gets the release
+    /// page instead.
+    fn install(&mut self) {
+        let version = self.ui.update.as_deref().and_then(update::Version::parse);
+        let Some(version) = version.filter(|_| update::installed()) else {
+            defer(Deferred::OpenUrl(update::RELEASES_PAGE));
+            return;
+        };
+        self.ui.checking = true;
+        self.ui.check_label = "Downloading…".into();
+        let raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let res = update::download(version).and_then(|path| update::run_installer(&path).map_err(update::Failure::Other));
+            match res {
+                Ok(()) => {
+                    crate::log(&format!("update: installer for {version} started, quitting"));
+                    crate::post_quit();
+                }
+                Err(e) => {
+                    crate::log(&format!("update: install of {version} failed: {e:?}"));
+                    *INSTALL_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+                    unsafe {
+                        // If the panel closed meanwhile this does nothing; the button resets on reopen.
+                        let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_INSTALL, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+        });
+        self.invalidate();
+    }
+
+    fn install_done(&mut self) {
+        self.ui.checking = false;
+        self.ui.check_label = "Retry update".into();
+        match INSTALL_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            Some(update::Failure::NoAsset) => {
+                self.ui.check_label = self.ui.update.as_ref().map_or("Check for updates".into(), |v| format!("Install version {v}"));
+                defer(Deferred::OpenUrl(update::RELEASES_PAGE));
+            }
+            Some(update::Failure::Other(e)) if e.contains("signature") => self.notify("Update not verified"),
+            _ => self.notify("Update failed"),
+        }
         self.invalidate();
     }
 
@@ -2323,6 +2372,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_APP_UPDATE => {
                 p.update_done(wp.0 != 0);
+                LRESULT(0)
+            }
+            WM_APP_INSTALL => {
+                p.install_done();
                 LRESULT(0)
             }
             WM_CLOSE => {

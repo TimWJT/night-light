@@ -337,6 +337,16 @@ fn toggle_panel() {
     panel::open();
 }
 
+/// Asks the main window (from any thread) to quit, e.g. once an update installer is running.
+pub fn post_quit() {
+    let main = MAIN.load(Ordering::SeqCst);
+    if main != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(main as *mut _)), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// Restores the displays (unless "keep warmth after quitting") and exits.
 pub fn quit() {
     panel::close(false);

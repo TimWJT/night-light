@@ -180,7 +180,13 @@ pub fn run_installer(path: &Path) -> Result<(), String> {
     let mut sig_path = path.as_os_str().to_owned();
     sig_path.push(".sig");
     let signature = std::fs::read_to_string(&sig_path).unwrap_or_default();
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    // Held open without write or delete sharing until the installer has started,
+    // so the file that was checked is the file that runs.
+    let mut file = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut data).map_err(|e| e.to_string())?;
     let hash = sha256(&data).ok_or("Could not check the update.")?;
     if !verify_hash(&hash, &signature, SIGNING_KEY) {
         return Err("The update's signature doesn't match, so it was not installed.".into());

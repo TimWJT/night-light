@@ -186,7 +186,11 @@ mod win {
             return;
         }
         let sleep = idle && !ALIVE.load(Ordering::SeqCst);
-        IDLE.store(sleep, Ordering::SeqCst);
+        // Called after every check: setting the timers again when nothing
+        // changed would restart their countdowns and starve the slower one.
+        if IDLE.swap(sleep, Ordering::SeqCst) == sleep {
+            return;
+        }
         // SAFETY: our own window, on its own thread.
         unsafe {
             if sleep {

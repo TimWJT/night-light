@@ -32,7 +32,7 @@ use crate::gamma::GammaApplyResult;
 use crate::gfx::{affine, col, gray, identity, pcwstr, rf, v2, wide, Align, Backend, Gfx};
 use crate::output::{Request, Writer};
 use crate::schedule::{self, CurvePoint};
-use crate::{cfg, hinstance, now_ms, system, update, update_cfg, PANEL_OPEN};
+use crate::{cfg, grayscale, hinstance, now_ms, system, update, update_cfg, PANEL_OPEN};
 
 const CLASS: PCWSTR = w!("NightLightPanel");
 const W: f32 = 750.0;
@@ -66,8 +66,9 @@ const SETTINGS_R: R = R::new(654.0, 12.0, 32.0, 32.0);
 const CLOSE_R: R = R::new(696.0, 12.0, 32.0, 32.0);
 const BACK_R: R = R::new(22.0, 12.0, 32.0, 32.0);
 const PLOT: R = R::new(82.0, 96.9, 622.0, 198.3);
-const SLIDER: R = R::new(50.0, 348.0, 548.0, 36.0);
-const PERCENT: R = R::new(608.0, 357.3, 36.0, 17.4);
+const SLIDER: R = R::new(50.0, 348.0, 448.0, 36.0);
+const PERCENT: R = R::new(504.0, 357.3, 36.0, 17.4);
+const GRAY_R: R = R::new(555.0, 351.0, 96.0, 30.0);
 const PAUSE: R = R::new(661.0, 351.0, 67.0, 30.0);
 const MENU: R = R::new(500.0, 215.6, 235.0, 136.4);
 const SNOOZE: [R; 3] = [
@@ -95,6 +96,11 @@ const WM_APP_INSTALL: u32 = WM_APP + 12;
 static HWND_PANEL: AtomicIsize = AtomicIsize::new(0);
 static UPDATE_RESULT: Mutex<Option<Result<Option<String>, String>>> = Mutex::new(None);
 static AUTO_CHECKED: AtomicBool = AtomicBool::new(false);
+/// The newer version the last check found. The panel closes whenever it loses
+/// the focus, so this outlives it.
+static FOUND_UPDATE: Mutex<Option<String>> = Mutex::new(None);
+/// An installer is being downloaded (also while the panel is closed).
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 /// Why the last install attempt failed (a success quits the app instead).
 static INSTALL_RESULT: Mutex<Option<update::Failure>> = Mutex::new(None);
 
@@ -143,6 +149,7 @@ enum Id {
     Plateau(usize),
     Plot,
     Slider,
+    Gray,
     Pause,
     Snooze(usize),
     Hours,
@@ -238,6 +245,7 @@ thread_local! {
 enum Deferred {
     Close(bool),
     Quit,
+    Gray,
     OpenUrl(&'static str),
 }
 
@@ -254,6 +262,7 @@ fn run_deferred() {
         match next {
             Some(Deferred::Close(by_focus)) => close(by_focus),
             Some(Deferred::Quit) => crate::quit(),
+            Some(Deferred::Gray) => crate::toggle_grayscale(),
             Some(Deferred::OpenUrl(url)) => unsafe {
                 let u = wide(url);
                 ShellExecuteW(None, w!("open"), pcwstr(&u), None, None, SW_SHOWNORMAL);
@@ -273,6 +282,26 @@ fn with_panel<T>(f: impl FnOnce(&mut Panel) -> T) -> Option<T> {
 
 // ---- entry points from main.rs ----------------------------------------------------------------
 
+/// The DPI to draw at: the monitor's own, or less where the whole panel would
+/// not fit its work area. The panel never scrolls and is never cut off.
+fn fit_dpi(dpi: u32, work_w: i32, work_h: i32) -> u32 {
+    let fit = (work_w as f32 / (W + 24.0)).min(work_h as f32 / (H + 24.0)) * 96.0;
+    dpi.min(fit.floor().max(48.0) as u32)
+}
+
+/// Drawing DPI and window box (x, y, w, h): bottom right of the work area, 12 DIPs in.
+fn place(dpi: u32, area: &RECT) -> (u32, i32, i32, i32, i32) {
+    let dpi = fit_dpi(dpi, area.right - area.left, area.bottom - area.top);
+    let px = |dip: f32| (dip * dpi as f32 / 96.0).round() as i32;
+    (dpi, area.right - px(W + 12.0), area.bottom - px(H + 12.0), px(W), px(H))
+}
+
+unsafe fn work_area(mon: HMONITOR) -> RECT {
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = GetMonitorInfoW(mon, &mut mi);
+    mi.rcWork
+}
+
 /// Opens the panel at the bottom-right of the monitor under the pointer, or
 /// focuses it if open.
 pub fn open() {
@@ -290,15 +319,9 @@ pub fn open() {
         let mut cur = POINT::default();
         let _ = GetCursorPos(&mut cur);
         let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut mi);
         let (mut dpi, mut dpi_y) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-        let s = dpi as f32 / 96.0;
-        let (w, h) = ((W * s).round() as i32, (H * s).round() as i32);
-        let area = mi.rcWork;
-        let x = area.right - ((W + 12.0) * s).round() as i32;
-        let y = area.bottom - ((H + 12.0) * s).round() as i32;
+        let (dpi, x, y, w, h) = place(dpi, &work_area(mon));
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CLASS,
@@ -367,7 +390,7 @@ pub fn open() {
         }
         crate::log(&format!("panel: shown {w}x{h} at {x},{y} dpi {dpi} visible={}", IsWindowVisible(hwnd).as_bool()));
         // Only installed copies check by themselves (not dev builds or copied exes).
-        if cfg().update_on_start && !AUTO_CHECKED.swap(true, Ordering::SeqCst) && update::installed() {
+        if cfg().update_on_start && !AUTO_CHECKED.load(Ordering::SeqCst) && update::installed() {
             SetTimer(Some(hwnd), T_UPDATE, 4000, None);
         }
     }
@@ -417,6 +440,11 @@ pub fn follow_settings() {
     });
 }
 
+/// Something shown in the panel changed outside it.
+pub fn refresh() {
+    with_panel(|p| p.invalidate());
+}
+
 pub fn notify(text: &str) {
     if with_panel(|p| p.notify(text)).is_none() {
         PENDING_NOTICE.with(|n| *n.borrow_mut() = Some(text.to_string()));
@@ -431,6 +459,13 @@ impl Ui {
         let now = now_ms();
         let paused = c.pause_until.is_finite() && c.pause_until > now && c.pause_until < 8.64e15;
         let points = load_points(&c);
+        let update = FOUND_UPDATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let installing = INSTALLING.load(Ordering::SeqCst);
+        let check_label = match &update {
+            _ if installing => "Downloading…".into(),
+            Some(v) => format!("Install version {v}"),
+            None => "Check for updates".into(),
+        };
         Ui {
             prefs: false,
             advanced: false,
@@ -460,9 +495,9 @@ impl Ui {
             undo_schedule: false,
             hardware: String::new(),
             warning: false,
-            update: None,
-            check_label: "Check for updates".into(),
-            checking: false,
+            update,
+            check_label,
+            checking: installing,
             displayed: None,
             anim: None,
         }
@@ -501,6 +536,14 @@ fn curve_points(points: &[Pt]) -> Vec<CurvePoint> {
     points.iter().map(|p| CurvePoint { t: p.t, k: p.k, ..Default::default() }).collect()
 }
 
+/// The minute halfway between point `i` and the next one (or midnight), if
+/// there is room for a point there.
+fn gap_after(points: &[Pt], i: usize) -> Option<f64> {
+    let from = points[i].t;
+    let to = points.get(i + 1).map_or(1440.0, |p| p.t);
+    (to - from >= 2.0).then(|| ((from + to) / 2.0).min(1439.0))
+}
+
 fn round_k(k: f64) -> i64 {
     ((k / 50.0).round() * 50.0) as i64
 }
@@ -516,7 +559,7 @@ fn current_minutes() -> f64 {
 
 /// Local (year, month, day, hour, minute) of an epoch-ms instant.
 fn local_parts(ms: f64) -> (u16, u16, u16, u16, u16) {
-    let ticks = (ms * 10_000.0) as u64 + 116_444_736_000_000_000;
+    let ticks = ((ms * 10_000.0) as u64).saturating_add(116_444_736_000_000_000);
     let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     unsafe {
         let mut utc = SYSTEMTIME::default();
@@ -581,7 +624,7 @@ fn make_tooltip(owner: HWND) -> HWND {
     }
 }
 
-fn until_text(end: f64) -> String {
+pub fn until_text(end: f64) -> String {
     let (y, mo, d, h, mi) = local_parts(end);
     let (ny, nmo, nd, _, _) = local_parts(now_ms());
     const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -657,6 +700,9 @@ impl Panel {
     }
 
     fn invalidate(&self) {
+        if self.hwnd.is_invalid() {
+            return; // tests; a null window would mean "repaint every window"
+        }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
@@ -721,7 +767,8 @@ impl Panel {
         }
     }
 
-    /// Saves to `schedule.json` (not mid-drag or mid-slide), like `persist()`.
+    /// Saves to `schedule.json` (not mid-drag, mid-slide or while arrow keys are
+    /// moving a point), like `persist()`.
     fn persist(&self) {
         if self.ui.drag.is_some() || self.ui.sliding {
             return;
@@ -962,6 +1009,23 @@ impl Panel {
         self.rebuild();
     }
 
+    /// Insert: a new point on the curve, halfway to the next one, with the focus on it.
+    fn insert_after(&mut self, i: usize) {
+        if self.ui.points.len() == 12 {
+            self.notify("12 point limit");
+            return;
+        }
+        let Some(t) = gap_after(&self.ui.points, i) else {
+            self.notify("No room for a point here");
+            return;
+        };
+        let k = (self.curve())(t).clamp(1200.0, 6500.0);
+        self.save();
+        self.ui.points.insert(i + 1, Pt { t, k });
+        self.rebuild();
+        self.ui.focus = Id::Dot(i + 1);
+    }
+
     fn drag_to(&mut self, x: f32, y: f32) {
         let Some(drag) = self.ui.drag.as_mut() else { return };
         match drag {
@@ -1040,15 +1104,21 @@ impl Panel {
         let v = ((v.clamp(20.0, 100.0) / 2.0).round() * 2.0).clamp(20.0, 100.0);
         self.clear_reset(1);
         if from_input {
-            self.ui.sliding = true;
-            unsafe {
-                SetTimer(Some(self.hwnd), T_SLIDE, 2000, None);
-            }
+            self.hold_save();
         }
         if v != self.ui.brightness {
             self.ui.brightness = v;
         }
         self.draw();
+    }
+
+    /// Holds saving until the input pauses for 2 s (or the panel closes), so a
+    /// held key writes the file once.
+    fn hold_save(&mut self) {
+        self.ui.sliding = true;
+        unsafe {
+            SetTimer(Some(self.hwnd), T_SLIDE, 2000, None);
+        }
     }
 
     fn slider_value_at(&self, x: f32) -> f64 {
@@ -1133,6 +1203,9 @@ impl Panel {
         let raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
             let res = update::check();
+            if let Ok(v) = &res {
+                *FOUND_UPDATE.lock().unwrap_or_else(|e| e.into_inner()) = v.clone();
+            }
             *UPDATE_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
             unsafe {
                 let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_UPDATE, WPARAM(automatic as usize), LPARAM(0));
@@ -1145,6 +1218,9 @@ impl Panel {
     /// was not installed, or a release without a signed `NightLight-*` installer, gets the release
     /// page instead.
     fn install(&mut self) {
+        if INSTALLING.load(Ordering::SeqCst) {
+            return;
+        }
         let version = self.ui.update.as_deref().and_then(update::Version::parse);
         let Some(version) = version.filter(|_| update::installed()) else {
             defer(Deferred::OpenUrl(update::RELEASES_PAGE));
@@ -1152,7 +1228,7 @@ impl Panel {
         };
         self.ui.checking = true;
         self.ui.check_label = "Downloading…".into();
-        let raw = self.hwnd.0 as isize;
+        INSTALLING.store(true, Ordering::SeqCst);
         std::thread::spawn(move || {
             let res = update::download(version).and_then(|path| update::run_installer(&path).map_err(update::Failure::Other));
             match res {
@@ -1163,9 +1239,14 @@ impl Panel {
                 Err(e) => {
                     crate::log(&format!("update: install of {version} failed: {e:?}"));
                     *INSTALL_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
-                    unsafe {
-                        // If the panel closed meanwhile this does nothing; the button resets on reopen.
-                        let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_INSTALL, WPARAM(0), LPARAM(0));
+                    INSTALLING.store(false, Ordering::SeqCst);
+                    // The panel open now, which may not be the one that started this.
+                    // With none open, the next one offers the install again.
+                    let panel = HWND_PANEL.load(Ordering::SeqCst);
+                    if panel != 0 {
+                        unsafe {
+                            let _ = PostMessageW(Some(HWND(panel as *mut _)), WM_APP_INSTALL, WPARAM(0), LPARAM(0));
+                        }
                     }
                 }
             }
@@ -1225,6 +1306,8 @@ impl Panel {
                 if ui.enabled { "Turn Night Light off" } else { "Turn Night Light on" }
             ),
             Id::Settings => if ui.warning { ui.hardware.clone() } else { "Settings".into() },
+            Id::Gray if grayscale::is_on() => "Bring the colors back".into(),
+            Id::Gray => "Make the whole screen black and white".into(),
             Id::Pause => "Turn off for a set time".into(),
             Id::Slider => format!("{}%", ui.brightness as i64),
             Id::None | Id::Plot if ui.menu.is_none() => {
@@ -1309,6 +1392,9 @@ impl Panel {
             if SLIDER.has(x, y) {
                 return Id::Slider;
             }
+            if GRAY_R.has(x, y) {
+                return Id::Gray;
+            }
             if PAUSE.has(x, y) {
                 return Id::Pause;
             }
@@ -1367,7 +1453,11 @@ impl Panel {
         let mut v = vec![Id::Power, Id::Settings, Id::Close];
         v.extend((0..ui.points.len()).map(Id::Dot));
         if ui.enabled {
-            v.extend([Id::Slider, Id::Pause]);
+            v.push(Id::Slider);
+        }
+        v.push(Id::Gray);
+        if ui.enabled {
+            v.push(Id::Pause);
         }
         if ui.menu.is_some() {
             v.extend([Id::Snooze(0), Id::Snooze(1), Id::Snooze(2), Id::Hours, Id::TurnOff]);
@@ -1387,6 +1477,7 @@ impl Panel {
                 (R::new(x_of(p.t) - 15.0, y_of(p.k) - 15.0, 30.0, 30.0), 15.0)
             }
             Id::Slider => (SLIDER, 4.0),
+            Id::Gray => (GRAY_R, 9.0),
             Id::Pause => (PAUSE, 9.0),
             Id::Snooze(i) => (SNOOZE[i], 10.0),
             Id::Hours => (HOURS_R, 8.0),
@@ -1434,6 +1525,8 @@ impl Panel {
             Id::Settings => self.settings(true),
             Id::Back => self.settings(false),
             Id::Close => self.dismiss(),
+            // Deferred: loading the Windows component may send messages here.
+            Id::Gray => defer(Deferred::Gray),
             Id::More => {
                 let on = !self.ui.advanced;
                 self.advanced(on);
@@ -1602,15 +1695,19 @@ impl Panel {
         let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
         let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
         let key = VIRTUAL_KEY(vk);
+        // While the mouse holds a point only Escape works: Delete could remove
+        // the very point being dragged.
+        if self.ui.drag.is_some() && key != VK_ESCAPE {
+            return !alt;
+        }
         if key == VK_TAB {
             self.move_focus(shift);
             return true;
         }
         if self.ui.menu.is_some() {
             if key == VK_ESCAPE {
+                self.ui.focus = self.ui.menu.unwrap_or(Id::Power);
                 self.hide_menu();
-                self.ui.focus = Id::Power;
-                self.invalidate();
                 return true;
             }
             if self.ui.focus == Id::Hours && key == VK_RETURN {
@@ -1644,6 +1741,10 @@ impl Panel {
                     self.remove(i);
                     return true;
                 }
+                if key == VK_INSERT {
+                    self.insert_after(i);
+                    return true;
+                }
                 let (dt, dk) = match key {
                     VK_LEFT => (-5.0, 0.0),
                     VK_RIGHT => (5.0, 0.0),
@@ -1655,6 +1756,7 @@ impl Panel {
                     self.save();
                 }
                 let p = self.ui.points[i];
+                self.hold_save();
                 self.move_point(i, p.t + dt, p.k + dk);
                 return true;
             }
@@ -1701,7 +1803,7 @@ impl Panel {
             '\u{8}' => {
                 self.ui.hours.pop();
             }
-            c if (c.is_ascii_digit() || c == '.' || c == ',' || c == ' ') && self.ui.hours.len() < 8 => {
+            c if (c.is_ascii_digit() || c == '.' || c == ',' || c == ' ') && self.ui.hours.len() < 6 => {
                 self.ui.hours.push(c)
             }
             _ => return,
@@ -1726,11 +1828,24 @@ impl Panel {
                     rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
                     self.brush = rt.CreateSolidColorBrush(&col(0, 1.0), None).ok();
                 }
+                if self.brush.is_none() {
+                    return false;
+                }
                 self.rt = Some(rt);
                 true
             }
             Err(_) => false,
         }
+    }
+
+    /// Puts the panel back in its corner of `mon`, sized for that monitor.
+    fn move_to(&mut self, mon: HMONITOR, dpi: u32) {
+        unsafe {
+            let (dpi, x, y, w, h) = place(dpi, &work_area(mon));
+            self.dpi = dpi;
+            let _ = SetWindowPos(self.hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        self.resize();
     }
 
     fn resize(&mut self) {
@@ -1758,22 +1873,7 @@ impl Panel {
         let rt = self.rt.clone().unwrap();
         unsafe {
             rt.BeginDraw();
-            rt.SetTransform(&identity());
-            rt.Clear(Some(&col(BG, 1.0)));
-            let painter = Painter { rt: &rt, gfx: &self.gfx, brush: self.brush.as_ref().unwrap() };
-            if self.ui.prefs {
-                self.paint_prefs(&painter);
-            } else {
-                self.paint_home(&painter);
-            }
-            if let Some(n) = &self.ui.notice {
-                painter.notice(n);
-            }
-            if self.ui.focus_visible {
-                if let Some((r, rad)) = self.rect_of(self.ui.focus) {
-                    painter.stroke_round(r.grow(3.0), rad + 3.0, 2.0, 0xffffff, 1.0);
-                }
-            }
+            self.paint_view(&Painter { rt: &rt, gfx: &self.gfx, brush: self.brush.as_ref().unwrap() });
             if rt.EndDraw(None, None).is_err() {
                 // D2DERR_RECREATE_TARGET and friends: rebuild on the next paint.
                 self.rt = None;
@@ -1783,6 +1883,25 @@ impl Panel {
         }
         if logging() {
             crate::log(&format!("paint {:.3}ms", started.elapsed().as_secs_f64() * 1000.0));
+        }
+    }
+
+    /// The view that is open now, on any render target.
+    unsafe fn paint_view(&self, painter: &Painter) {
+        painter.rt.SetTransform(&identity());
+        painter.rt.Clear(Some(&col(BG, 1.0)));
+        if self.ui.prefs {
+            self.paint_prefs(painter);
+        } else {
+            self.paint_home(painter);
+        }
+        if let Some(n) = &self.ui.notice {
+            painter.notice(n);
+        }
+        if self.ui.focus_visible {
+            if let Some((r, rad)) = self.rect_of(self.ui.focus) {
+                painter.stroke_round(r.grow(3.0), rad + 3.0, 2.0, 0xffffff, 1.0);
+            }
         }
     }
 
@@ -1852,6 +1971,12 @@ impl Panel {
         p.circle(tx, SLIDER.cy(), 8.0, 0xffffff, 1.0);
         let footer_text = if on { TEXT } else { 0xabaeb9 };
         p.text(&format!("{}%", ui.brightness as i64), PERCENT, 13.0, 600, Align::Right, footer_text);
+        // Grayscale works with Night Light on or off, so it never looks disabled.
+        let gs = grayscale::is_on();
+        let gbg = if gs { ACCENT } else if ui.hover == Id::Gray { LIFT_HOVER } else { LIFT };
+        p.fill_round(GRAY_R, 9.0, gbg, 1.0);
+        let label = if gs { "✓ Grayscale" } else { "Grayscale" };
+        p.text(label, GRAY_R, 12.0, 600, Align::Center, if gs { ON_ACCENT } else { TEXT });
         let open = ui.menu == Some(Id::Pause);
         let pbg = if open { ACCENT } else if on && (ui.hover == Id::Pause) { LIFT_HOVER } else { LIFT };
         let pfg = if open { ON_ACCENT } else if on { footer_text } else { DISABLED };
@@ -2120,7 +2245,7 @@ thread_local! {
 
 /// Drawing helpers over one frame's render target.
 struct Painter<'a> {
-    rt: &'a ID2D1HwndRenderTarget,
+    rt: &'a ID2D1RenderTarget,
     gfx: &'a Gfx,
     brush: &'a ID2D1SolidColorBrush,
 }
@@ -2255,10 +2380,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                p.dpi = (wp.0 & 0xffff) as u32;
                 let r = &*(lp.0 as *const RECT);
-                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                p.resize();
+                p.move_to(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), (wp.0 & 0xffff) as u32);
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE => {
+                let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let (mut dpi, mut dpi_y) = (96u32, 96u32);
+                let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+                p.move_to(mon, dpi);
                 LRESULT(0)
             }
             WM_ACTIVATE => {
@@ -2357,6 +2487,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     T_UPDATE => {
                         let _ = KillTimer(Some(hwnd), T_UPDATE);
+                        // Only now: a panel closed within 4 s leaves the check to the next one.
+                        AUTO_CHECKED.store(true, Ordering::SeqCst);
                         p.check_updates(true);
                     }
                     T_SLIDE => p.finish_slider(),
@@ -2422,6 +2554,180 @@ mod tests {
             assert_eq!(*i, wi);
             assert!((r.x - wx).abs() < 0.6 && (r.y - wy).abs() < 0.6 && (r.w - ww).abs() < 0.6, "{r:?}");
         }
+    }
+
+    #[test]
+    fn the_whole_panel_fits_every_work_area() {
+        // Screen size, scale %, taskbar height in DIPs.
+        for (w, h) in [(1366, 768), (1280, 720), (1920, 1080), (2560, 1440), (3840, 2160), (1080, 1920)] {
+            for scale in [100, 125, 150, 175, 200, 250, 300] {
+                let area = RECT { left: -w, top: 0, right: 0, bottom: h - 48 * scale / 100 };
+                let want = 96 * scale as u32 / 100;
+                let (dpi, x, y, pw, ph) = place(want, &area);
+                assert!(x >= area.left && y >= area.top, "{w}x{h} at {scale}%: {x},{y}");
+                assert!(x + pw <= area.right && y + ph <= area.bottom, "{w}x{h} at {scale}%");
+                assert!(dpi <= want);
+            }
+        }
+        // Where it fits, the monitor's own scale is used.
+        let laptop = RECT { left: 0, top: 0, right: 1366, bottom: 720 };
+        assert_eq!(place(96, &laptop), (96, 604, 308, 750, 400));
+    }
+
+    #[test]
+    fn insert_goes_halfway_to_the_next_point() {
+        let p = pts(&[(300.0, 2300.0), (301.5, 2300.0), (1400.0, 6500.0), (1439.0, 6500.0)]);
+        assert_eq!(gap_after(&p, 0), None);
+        assert_eq!(gap_after(&p, 1), Some(850.75));
+        assert_eq!(gap_after(&p, 2), Some(1419.5));
+        assert_eq!(gap_after(&p, 3), None);
+    }
+
+    /// A panel with no window: it can be driven and painted, but never shown,
+    /// and it has no writer, so no display is touched.
+    fn windowless() -> Panel {
+        Panel {
+            hwnd: HWND::default(),
+            dpi: 96,
+            backend: Backend::Software,
+            gfx: Gfx::new().unwrap(),
+            rt: None,
+            brush: None,
+            writer: None,
+            tracking: false,
+            tip: HWND::default(),
+            tip_text: vec![0],
+            ui: Ui::from_settings(),
+        }
+    }
+
+    #[test]
+    fn delete_while_dragging_a_point_is_ignored() {
+        let mut p = windowless();
+        let last = p.ui.points.len() - 1;
+        let at = p.ui.points[last];
+        p.ui.focus = Id::Dot(last);
+        p.ui.drag = Some(Drag::Dot { i: last, x0: 0.0, y0: 0.0, t0: at.t, k0: at.k, changed: false });
+        assert!(p.on_key(VK_DELETE.0, false));
+        assert_eq!(p.ui.points.len(), last + 1);
+        p.drag_to(5.0, 5.0); // used to index past the end and crash the app
+    }
+
+    #[test]
+    fn grayscale_is_reachable_with_night_light_on_or_off() {
+        let mut p = windowless();
+        for on in [true, false] {
+            p.ui.enabled = on;
+            assert_eq!(p.hit(GRAY_R.cx(), GRAY_R.cy()), Id::Gray);
+            assert!(p.focus_order().contains(&Id::Gray));
+            assert!(!p.tip_at(Id::Gray, GRAY_R.cx(), GRAY_R.cy()).is_empty());
+        }
+    }
+
+    #[test]
+    fn labels_fit_their_boxes() {
+        let g = Gfx::new().unwrap();
+        for (text, size, weight, room) in [
+            ("✓ Grayscale", 12.0, 600, GRAY_R.w - 12.0),
+            ("Pause ▾", 12.0, 600, PAUSE.w - 8.0),
+            ("100%", 13.0, 600, PERCENT.w),
+            ("8888.8", 13.0, 400, HOURS_R.w - 18.0),
+            ("Turn off", 13.0, 600, TURN_OFF_R.w - 12.0),
+            ("Settings file was damaged", 12.0, 400, 200.0),
+            ("Another color filter is on", 12.0, 400, 200.0),
+            ("Enter a positive number of hours.", 12.0, 400, 200.0),
+            ("Off until 28 Sep 00:00", 12.0, 400, UNTIL_R.w),
+        ] {
+            assert!(g.measure(text, size, weight) <= room, "{text}: {} > {room}", g.measure(text, size, weight));
+        }
+        for (a, b) in [(SLIDER, PERCENT), (PERCENT, GRAY_R), (GRAY_R, PAUSE)] {
+            assert!(a.r() < b.x);
+        }
+    }
+
+    /// Paints every view into memory at 100, 150 and 200% and saves bitmaps:
+    /// `NIGHT_LIGHT_VIEWS=<folder> cargo test paint_views -- --ignored`.
+    #[test]
+    #[ignore]
+    fn paint_views() {
+        let dir = std::path::PathBuf::from(std::env::var("NIGHT_LIGHT_VIEWS").unwrap());
+        let mut p = windowless();
+        for scale in [100u32, 150, 200] {
+            for view in ["main", "off", "menu", "settings", "more"] {
+                p.ui = Ui::from_settings();
+                p.ui.points = pts(&[(300.0, 2300.0), (540.0, 6500.0), (960.0, 6500.0), (1170.0, 3400.0), (1439.0, 2300.0)]);
+                match view {
+                    "main" => p.ui.hover = Id::Dot(4),
+                    "off" => {
+                        p.ui.enabled = false;
+                        p.ui.resume_at = now_ms() + 9.0e7;
+                        (p.ui.focus, p.ui.focus_visible) = (Id::Gray, true);
+                    }
+                    "menu" => {
+                        p.ui.menu = Some(Id::Pause);
+                        p.ui.focus = Id::Hours;
+                        p.ui.hours = "8888.8".into();
+                        p.ui.notice = Some("Enter a positive number of hours.".into());
+                    }
+                    "settings" => {
+                        p.ui.prefs = true;
+                        p.ui.reset_phase = [Phase::Undo, Phase::Confirm];
+                    }
+                    _ => {
+                        (p.ui.prefs, p.ui.advanced) = (true, true);
+                        p.ui.hardware = "Display limited the filter strength".into();
+                    }
+                }
+                let bmp = unsafe { snapshot(&p, scale) };
+                std::fs::write(dir.join(format!("{view}-{scale}.bmp")), bmp).unwrap();
+            }
+        }
+    }
+
+    /// Paints into a memory bitmap and returns it as a .bmp file.
+    unsafe fn snapshot(p: &Panel, scale: u32) -> Vec<u8> {
+        let (w, h) = (W as i32 * scale as i32 / 100, H as i32 * scale as i32 / 100);
+        let head = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        };
+        let info = BITMAPINFO { bmiHeader: head, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let dc = CreateCompatibleDC(None);
+        let bmp = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+        let old = SelectObject(dc, bmp.into());
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0 * scale as f32 / 100.0,
+            dpiY: 96.0 * scale as f32 / 100.0,
+            ..Default::default()
+        };
+        let rt = p.gfx.d2d.CreateDCRenderTarget(&props).unwrap();
+        rt.BindDC(dc, &RECT { left: 0, top: 0, right: w, bottom: h }).unwrap();
+        let brush = rt.CreateSolidColorBrush(&col(0, 1.0), None).unwrap();
+        rt.BeginDraw();
+        p.paint_view(&Painter { rt: &rt, gfx: &p.gfx, brush: &brush });
+        rt.EndDraw(None, None).unwrap();
+        let _ = GdiFlush();
+        let len = (w * h * 4) as usize;
+        let mut out = b"BM".to_vec();
+        out.extend((54 + len as u32).to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(54u32.to_le_bytes());
+        out.extend(std::slice::from_raw_parts(&head as *const _ as *const u8, 40));
+        out.extend(std::slice::from_raw_parts(bits as *const u8, len));
+        SelectObject(dc, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        out
     }
 
     #[test]

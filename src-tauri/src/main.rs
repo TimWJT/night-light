@@ -490,10 +490,10 @@ fn main() {
             }));
 
             let path = app.path().app_config_dir().ok().map(|d| d.join("schedule.json"));
-            let saved: Option<schedule::ScheduleConfig> = path
-                .as_ref()
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|b| serde_json::from_slice(&b).ok());
+            let saved = match path.as_deref().map(engine::load_schedule) {
+                Some(engine::Loaded::Good(c) | engine::Loaded::Damaged(Some(c))) => Some(c),
+                _ => None,
+            };
             if let (Some(cfg), Some(ctl)) = (&saved, CONTROLLER.get()) {
                 ctl.set_keep_on_exit(cfg.keep_on_close);
                 CLOSE_TO_TRAY.store(cfg.close_to_tray, Ordering::SeqCst);

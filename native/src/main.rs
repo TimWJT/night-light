@@ -18,6 +18,7 @@ mod engine;
 #[path = "../../src-tauri/src/gamma.rs"]
 mod gamma;
 mod gfx;
+mod grayscale;
 mod output;
 mod panel;
 #[path = "../../src-tauri/src/schedule.rs"]
@@ -27,9 +28,9 @@ mod system;
 mod ticks;
 mod update;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::{w, PCWSTR};
@@ -50,9 +51,6 @@ pub static ENGINE: OnceLock<Engine> = OnceLock::new();
 /// True while the panel window exists; the panel then drives the display.
 pub static PANEL_OPEN: AtomicBool = AtomicBool::new(false);
 static MAIN: AtomicIsize = AtomicIsize::new(0);
-/// When the panel last closed by losing focus (epoch ms), so the tray click
-/// that took the focus does not reopen it at once.
-static LAST_DISMISS: AtomicU64 = AtomicU64::new(0);
 
 const MAIN_CLASS: PCWSTR = w!("NightLightNative");
 const INSTANCE_NAME: PCWSTR = w!("Local\\TimWJT.NightLight.Native");
@@ -61,6 +59,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_SHOW: u32 = WM_APP + 2;
 /// Posted by `night-light.exe --quit` (scripts and benchmarks): quit cleanly.
 const WM_APP_QUIT: u32 = WM_APP + 3;
+/// The settings changed: update the tray tip.
+const WM_APP_TIP: u32 = WM_APP + 4;
 const TIMER_TRAY: usize = 1;
 
 const CMD_OPEN: usize = 1;
@@ -68,10 +68,18 @@ const CMD_POWER: usize = 2;
 const CMD_HOUR: usize = 3;
 const CMD_MORNING: usize = 4;
 const CMD_QUIT: usize = 5;
+const CMD_GRAY: usize = 6;
 
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static TRAY_TRIES: Cell<u32> = const { Cell::new(0) };
+    /// When the panel last closed by losing focus, so the tray click that took
+    /// the focus does not reopen it at once. (Not wall-clock time: setting the
+    /// clock back would leave the tray icon dead until it caught up.)
+    static LAST_DISMISS: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    /// The second press of a double-click on the tray icon has been seen.
+    static TRAY_DOUBLE: Cell<bool> = const { Cell::new(false) };
+    static TRAY_TIP: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 pub fn now_ms() -> f64 {
@@ -132,6 +140,10 @@ pub fn update_cfg(f: impl FnOnce(&mut schedule::ScheduleConfig)) {
     if persist_schedule(engine).is_err() {
         panel::notify("Schedule save failed");
     }
+    // Posted, not called: the panel may be in the middle of handling input.
+    unsafe {
+        let _ = PostMessageW(Some(main_hwnd()), WM_APP_TIP, WPARAM(0), LPARAM(0));
+    }
 }
 
 // ---- schedule engine (shared timer hooks, called by ticks.rs) -------------------------------
@@ -160,10 +172,11 @@ fn run_engine(force: bool) {
     }
     drop(last);
     sync_idle();
+    refresh_tray_tip();
 }
 
 /// Suspends every timer when Night Light is off indefinitely, the panel is
-/// closed and every display is back on its own ramp.
+/// closed, grayscale is off and every display is back on its own ramp.
 fn sync_idle() {
     if PANEL_OPEN.load(Ordering::SeqCst) {
         ticks::set_idle(false);
@@ -172,7 +185,7 @@ fn sync_idle() {
     let c = cfg();
     let off = !c.enabled && c.pause_until == 0.0;
     let clean = CONTROLLER.get().map_or(false, |ctl| ctl.is_clean_off());
-    ticks::set_idle(off && clean);
+    ticks::set_idle(off && clean && !grayscale::is_on());
 }
 
 pub(crate) fn schedule_tick() {
@@ -196,14 +209,31 @@ pub(crate) fn resumed() {
     if let Some(ctl) = CONTROLLER.get() {
         ctl.note_resume(std::time::Instant::now());
     }
+    if let Err(e) = grayscale::reapply() {
+        panel::notify(e.text());
+        panel::refresh();
+    }
     schedule_tick();
     reassert_tick();
+}
+
+/// Grayscale for the whole screen on or off (panel button and tray menu).
+/// It does not depend on Night Light being on.
+pub fn toggle_grayscale() {
+    if let Err(e) = grayscale::set(!grayscale::is_on()) {
+        panel::notify(e.text());
+        if !PANEL_OPEN.load(Ordering::SeqCst) {
+            panel::open();
+        }
+    }
+    panel::refresh();
+    sync_idle();
 }
 
 /// The panel closed: the engine takes the display back.
 pub fn panel_closed(by_focus: bool) {
     if by_focus {
-        LAST_DISMISS.store(now_ms() as u64, Ordering::SeqCst);
+        LAST_DISMISS.with(|t| t.set(Some(std::time::Instant::now())));
     }
     PANEL_OPEN.store(false, Ordering::SeqCst);
     ticks::webview_changed(false);
@@ -223,10 +253,30 @@ fn tray_data() -> NOTIFYICONDATAW {
         uFlags: NIF_TIP | NIF_SHOWTIP,
         ..Default::default()
     };
-    for (d, s) in nid.szTip.iter_mut().zip("Night Light".encode_utf16()) {
+    for (d, s) in nid.szTip.iter_mut().zip(tray_tip(&cfg(), now_ms()).encode_utf16()) {
         *d = s;
     }
     nid
+}
+
+/// What hovering the tray icon says.
+fn tray_tip(c: &schedule::ScheduleConfig, now: f64) -> String {
+    if !c.enabled {
+        "Night Light: Off".into()
+    } else if c.pause_until > now {
+        format!("Night Light: {}", panel::until_text(c.pause_until))
+    } else {
+        "Night Light: On".into()
+    }
+}
+
+fn refresh_tray_tip() {
+    let text = tray_tip(&cfg(), now_ms());
+    if TRAY_TIP.with(|t| t.replace(text.clone()) != text) {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &tray_data());
+        }
+    }
 }
 
 fn add_tray() -> bool {
@@ -282,6 +332,9 @@ fn tray_menu() {
         add(CMD_HOUR, "Pause for 1 hour");
         add(CMD_MORNING, "Pause until morning");
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        let checked = if grayscale::is_on() { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(menu, MF_STRING | checked, CMD_GRAY, w!("Grayscale screen"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add(CMD_QUIT, "Quit Night Light");
         let _ = SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
         let mut p = POINT::default();
@@ -294,6 +347,7 @@ fn tray_menu() {
         match cmd.0 as usize {
             CMD_OPEN => panel::open(),
             CMD_POWER | CMD_HOUR | CMD_MORNING => tray_action(cmd.0 as usize),
+            CMD_GRAY => toggle_grayscale(),
             CMD_QUIT => quit(),
             _ => {}
         }
@@ -331,7 +385,7 @@ fn toggle_panel() {
         panel::close(true);
         return;
     }
-    if (now_ms() as u64).saturating_sub(LAST_DISMISS.load(Ordering::SeqCst)) < 600 {
+    if LAST_DISMISS.with(|t| t.get()).is_some_and(|t| t.elapsed().as_millis() < 600) {
         return;
     }
     panel::open();
@@ -350,6 +404,7 @@ pub fn post_quit() {
 /// Restores the displays (unless "keep warmth after quitting") and exits.
 pub fn quit() {
     panel::close(false);
+    grayscale::shutdown();
     if let Some(ctl) = CONTROLLER.get() {
         ctl.shutdown();
     }
@@ -361,6 +416,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     match msg {
         WM_TRAY => {
             match lp.0 as u32 {
+                // A double-click opens the panel; its second click must not close it again.
+                WM_LBUTTONDBLCLK => TRAY_DOUBLE.with(|d| d.set(true)),
+                WM_LBUTTONUP if TRAY_DOUBLE.with(|d| d.replace(false)) => panel::open(),
                 WM_LBUTTONUP => toggle_panel(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(),
                 _ => {}
@@ -373,6 +431,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_APP_QUIT => {
             quit();
+            LRESULT(0)
+        }
+        WM_APP_TIP => {
+            refresh_tray_tip();
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_TRAY => {
@@ -388,6 +450,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wp.0 != 0 {
+                grayscale::shutdown();
                 if let Some(ctl) = CONTROLLER.get() {
                     ctl.shutdown();
                 }
@@ -412,9 +475,17 @@ fn main() {
     unsafe {
         let _mutex = CreateMutexW(None, false, INSTANCE_NAME);
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(h) = FindWindowW(MAIN_CLASS, None) {
-                let msg = if std::env::args().any(|a| a == "--quit") { WM_APP_QUIT } else { WM_APP_SHOW };
-                let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
+            let quitting = std::env::args().any(|a| a == "--quit");
+            // A sign-in start (`--minimized`) while already running shows nothing.
+            if quitting || !start_hidden {
+                if let Ok(h) = FindWindowW(MAIN_CLASS, None) {
+                    // Hand over the right to take the focus, or the panel opens behind.
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(h, Some(&mut pid));
+                    let _ = AllowSetForegroundWindow(pid);
+                    let msg = if quitting { WM_APP_QUIT } else { WM_APP_SHOW };
+                    let _ = PostMessageW(Some(h), msg, WPARAM(0), LPARAM(0));
+                }
             }
             return;
         }
@@ -426,6 +497,7 @@ fn main() {
     let _ = CONTROLLER.set(ctl.clone());
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        grayscale::emergency_off();
         if let Some(ctl) = CONTROLLER.get() {
             ctl.emergency_restore();
         }
@@ -433,10 +505,18 @@ fn main() {
     }));
 
     let path = system::schedule_path();
-    let saved: Option<schedule::ScheduleConfig> =
-        path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok());
-    let have_saved = saved.is_some();
-    let cfg = saved.clone().unwrap_or_else(|| schedule::ScheduleConfig {
+    let loaded = path.as_deref().map_or(engine::Loaded::Missing, engine::load_schedule);
+    if matches!(loaded, engine::Loaded::Damaged(_)) {
+        panel::notify("Settings file was damaged");
+    }
+    // An unreadable file is left as it is until the user changes something.
+    let save_now = matches!(loaded, engine::Loaded::Missing | engine::Loaded::Damaged(_));
+    let (cfg, saved) = match loaded {
+        engine::Loaded::Good(c) => (Some(c.clone()), Some(c)),
+        engine::Loaded::Damaged(c) => (c, None),
+        _ => (None, None),
+    };
+    let cfg = cfg.unwrap_or_else(|| schedule::ScheduleConfig {
         mode: "curve".into(),
         points: Some(starter_points()),
         ..Default::default()
@@ -448,7 +528,7 @@ fn main() {
         last_key: Mutex::new(None),
         path,
     });
-    if !have_saved {
+    if save_now {
         if let Some(e) = ENGINE.get() {
             let _ = persist_schedule(e);
         }
@@ -484,6 +564,7 @@ fn main() {
         TASKBAR_CREATED.with(|t| t.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
     }
     add_tray_retrying();
+    grayscale::recover();
 
     run_engine(true);
     let _ = ticks::start(false);
@@ -499,7 +580,26 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
+    grayscale::shutdown();
     if let Some(ctl) = CONTROLLER.get() {
         ctl.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tray_tip_says_what_the_screen_is_doing() {
+        let now = now_ms();
+        let mut c = schedule::ScheduleConfig::default();
+        assert_eq!(tray_tip(&c, now), "Night Light: On");
+        c.pause_until = now - 1.0;
+        assert_eq!(tray_tip(&c, now), "Night Light: On", "a pause that ended");
+        c.pause_until = now + 3_600_000.0;
+        assert!(tray_tip(&c, now).starts_with("Night Light: Off until "));
+        c.enabled = false;
+        assert_eq!(tray_tip(&c, now), "Night Light: Off");
     }
 }

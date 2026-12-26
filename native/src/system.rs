@@ -21,10 +21,28 @@ const RUN_VALUE: PCWSTR = w!("Night Light");
 /// The argument the Tauri build registered; a sign-in start stays in the tray.
 pub const AUTOSTART_ARG: &str = "--minimized";
 
-/// On when the Run entry exists and Task Manager has not disabled it.
+/// The program a Run entry starts: the quoted part, or up to `.exe` (older
+/// versions wrote the path without quotes, spaces and all).
+fn run_target(cmd: &str) -> &str {
+    let cmd = cmd.trim();
+    match cmd.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(""),
+        None => cmd.to_ascii_lowercase().find(".exe").map_or(cmd, |i| &cmd[..i + 4]),
+    }
+}
+
+/// On when the Run entry exists, points at a program that is still there, and
+/// Task Manager has not disabled it.
 pub fn autostart_enabled() -> bool {
     unsafe {
-        if RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, None, None).is_err() {
+        let mut cmd = [0u16; 1024];
+        let mut len = std::mem::size_of_val(&cmd) as u32;
+        let data = Some(cmd.as_mut_ptr() as *mut _);
+        if RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, None, data, Some(&mut len)).is_err() {
+            return false;
+        }
+        let end = cmd.iter().position(|&c| c == 0).unwrap_or(cmd.len());
+        if !std::path::Path::new(run_target(&String::from_utf16_lossy(&cmd[..end]))).is_file() {
             return false;
         }
         let mut buf = [0u8; 12];
@@ -46,7 +64,7 @@ pub fn autostart_enabled() -> bool {
 pub fn set_autostart(on: bool) -> bool {
     unsafe {
         if on {
-            let exe = std::env::current_exe().unwrap_or_default();
+            let Ok(exe) = std::env::current_exe() else { return autostart_enabled() };
             let cmd = wide(&format!("\"{}\" {AUTOSTART_ARG}", exe.display()));
             let bytes = std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2);
             let _ = RegSetKeyValueW(
@@ -71,4 +89,17 @@ pub fn set_autostart(on: bool) -> bool {
         }
     }
     autostart_enabled()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_program_out_of_a_run_entry() {
+        assert_eq!(run_target(r#""C:\A b\night-light.exe" --minimized"#), r"C:\A b\night-light.exe");
+        assert_eq!(run_target(r"C:\A b\Night-Light.EXE --minimized"), r"C:\A b\Night-Light.EXE");
+        assert_eq!(run_target(r#""" --minimized"#), "");
+        assert_eq!(run_target(""), "");
+    }
 }

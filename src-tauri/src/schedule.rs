@@ -300,6 +300,13 @@ pub fn evaluate(cfg: &ScheduleConfig, clock: &Clock) -> Target {
 /// When "Pause until morning" ends: the next time the curve climbs back to
 /// its daytime (coolest) value, or 07:00 if the curve never changes.
 pub fn next_morning(cfg: &ScheduleConfig, clock: &Clock) -> f64 {
+    next_morning_at(cfg, clock, platform::local_minutes)
+}
+
+/// `local_minutes` gives the wall-clock minute of the day at an epoch-ms
+/// instant, so the end lands on the right clock time when the clocks change
+/// during the night.
+fn next_morning_at(cfg: &ScheduleConfig, clock: &Clock, local_minutes: impl Fn(f64) -> i32) -> f64 {
     let pts = cfg.curve();
     let k = |m: i32| {
         let m = m.rem_euclid(1440) as f64;
@@ -321,7 +328,13 @@ pub fn next_morning(cfg: &ScheduleConfig, clock: &Clock) -> f64 {
         0 => 1440,
         d => d,
     });
-    clock.now_ms - clock.now_ms.rem_euclid(60_000.0) + ahead as f64 * 60_000.0
+    let end = clock.now_ms - clock.now_ms.rem_euclid(60_000.0) + ahead as f64 * 60_000.0;
+    let want = (clock.minutes + ahead).rem_euclid(1440);
+    // How far the wall clock is ahead of (or behind) the wanted time by then.
+    let off = |ms: f64| (local_minutes(ms) - want + 720).rem_euclid(1440) - 720;
+    let shifted = end - off(end) as f64 * 60_000.0;
+    // A wanted time the clock change skips has no exact match: keep the plain sum.
+    if off(shifted) == 0 { shifted } else { end }
 }
 
 /// The PC's local time right now.
@@ -330,11 +343,13 @@ pub fn system_clock() -> Clock {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as f64)
         .unwrap_or(0.0);
-    Clock { minutes: platform::local_minutes(now_ms), now_ms }
+    Clock { minutes: platform::local_minutes_now(now_ms), now_ms }
 }
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use std::ffi::c_void;
+
     #[repr(C)]
     #[derive(Default)]
     struct SystemTime {
@@ -351,9 +366,24 @@ mod platform {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetLocalTime(st: *mut SystemTime);
+        fn FileTimeToSystemTime(ft: *const u64, st: *mut SystemTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTime(tz: *const c_void, utc: *const SystemTime, local: *mut SystemTime) -> i32;
     }
 
-    pub fn local_minutes(_now_ms: f64) -> i32 {
+    /// The local minute of the day at any epoch-ms instant.
+    pub fn local_minutes(ms: f64) -> i32 {
+        // FILETIME: 100 ns ticks since 1601 (two little-endian halves, i.e. a u64).
+        let ticks = ((ms * 10_000.0) as u64).saturating_add(116_444_736_000_000_000);
+        let (mut utc, mut local) = (SystemTime::default(), SystemTime::default());
+        // SAFETY: correctly laid out structs; a null zone means the current one.
+        unsafe {
+            FileTimeToSystemTime(&ticks, &mut utc);
+            SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local);
+        }
+        local.hour as i32 * 60 + local.minute as i32
+    }
+
+    pub fn local_minutes_now(_now_ms: f64) -> i32 {
         let mut st = SystemTime::default();
         // SAFETY: a correctly laid out, writable struct.
         unsafe { GetLocalTime(&mut st) };
@@ -367,6 +397,8 @@ mod platform {
     pub fn local_minutes(now_ms: f64) -> i32 {
         ((now_ms / 60_000.0).floor() as i64).rem_euclid(1440) as i32
     }
+
+    pub use local_minutes as local_minutes_now;
 }
 
 #[cfg(test)]
@@ -491,11 +523,37 @@ mod tests {
         const T0: f64 = 999_999_960_000.0; // a whole minute
         let c = Clock { minutes: 1320, now_ms: T0 + 30_000.0 };
         // The curve eases in, so it is within 1 K of daytime a minute or two before 09:00.
-        let end = next_morning(&cfg, &c);
+        let utc_offset = |c: Clock| move |ms: f64| (c.minutes as i64 + ((ms - T0) / 60_000.0).floor() as i64).rem_euclid(1440) as i32;
+        let end = next_morning_at(&cfg, &c, utc_offset(c));
         assert!(end <= T0 + 11.0 * 3_600_000.0 && end >= T0 + 10.9 * 3_600_000.0, "{end}");
         // During the day it is the next morning, not now.
         let noon = Clock { minutes: 720, now_ms: T0 };
-        assert_eq!(next_morning(&cfg, &noon), end + 10.0 * 3_600_000.0);
+        assert_eq!(next_morning_at(&cfg, &noon, utc_offset(noon)), end + 10.0 * 3_600_000.0);
+    }
+
+    #[test]
+    fn pause_until_morning_keeps_its_clock_time_when_the_clocks_change() {
+        const T0: f64 = 999_999_960_000.0;
+        const H: f64 = 3_600_000.0;
+        let cfg = starter();
+        let c = Clock { minutes: 1320, now_ms: T0 };
+        // Local time from 22:00, with the clocks moving by `shift` minutes four hours later.
+        let zone = |shift: i64| {
+            move |ms: f64| {
+                let gone = ((ms - T0) / 60_000.0).floor() as i64;
+                (1320 + gone + if gone >= 240 { shift } else { 0 }).rem_euclid(1440) as i32
+            }
+        };
+        let plain = next_morning_at(&cfg, &c, zone(0));
+        assert_eq!(next_morning_at(&cfg, &c, zone(60)), plain - H, "clocks forward: an hour less to wait");
+        assert_eq!(next_morning_at(&cfg, &c, zone(-60)), plain + H, "clocks back: an hour more");
+    }
+
+    #[test]
+    fn local_minutes_agrees_with_the_system_clock() {
+        let c = system_clock();
+        let d = (platform::local_minutes(c.now_ms) - c.minutes).rem_euclid(1440);
+        assert!(d <= 1 || d == 1439, "{d}");
     }
 
     #[test]
@@ -506,8 +564,9 @@ mod tests {
             ..Default::default()
         };
         let minute = 1.0e12 - 40_000.0; // clock()'s time, rounded down to the minute
-        assert_eq!(next_morning(&cfg, &clock(1380)), minute + 8.0 * 3_600_000.0);
-        assert_eq!(next_morning(&cfg, &clock(420)), minute + 24.0 * 3_600_000.0);
+        let zone = |start: i64| move |ms: f64| (start + ((ms - minute) / 60_000.0).floor() as i64).rem_euclid(1440) as i32;
+        assert_eq!(next_morning_at(&cfg, &clock(1380), zone(1380)), minute + 8.0 * 3_600_000.0);
+        assert_eq!(next_morning_at(&cfg, &clock(420), zone(420)), minute + 24.0 * 3_600_000.0);
     }
 
     #[test]

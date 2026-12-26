@@ -6,7 +6,7 @@ This app was previously called Flux. It is separate from Windows' built-in Night
 
 Source and releases: <https://github.com/TimWJT/night-light>
 
-The UI is plain HTML, CSS and JS (a compact 24-hour graph with smooth transitions). The build also produces `Night Light.html`, a single self-contained file with everything inlined that runs in any browser as a window-only preview; only the Windows desktop app changes the display. Display calculation and scheduling run 100% offline with zero telemetry; your schedule never leaves the machine. In the desktop app, an optional startup/manual update check queries GitHub Releases (and can be disabled in Settings).
+The desktop app is a native Win32 + Direct2D program (`native/`). The same panel also exists as plain HTML, CSS and JS; that build produces `Night Light.html`, a single self-contained file with everything inlined that runs in any browser as a window-only preview; only the Windows desktop app changes the display. Display calculation and scheduling run 100% offline with zero telemetry; your schedule never leaves the machine. In the desktop app, an optional startup/manual update check queries GitHub Releases (and can be disabled in Settings).
 
 ## Download
 
@@ -39,28 +39,30 @@ Since 1.4.0 the installer ships the native Win32 + Direct2D build in `native/` i
 |---|---|
 | **Hardware Gamma LUT** | Writes a 3×256 16-bit lookup table directly to the display controller via Win32 `SetDeviceGammaRamp` (preserving any gentle pre-existing calibration baseline and clamping cleanly when drivers enforce GDI gamma range limits). True blacks stay `(0, 0, 0)` with zero GPU compositor overhead. |
 | **Daily schedule** | Double-click to add a point, drag to change time or warmth, and right-click to remove. The curve smoothly connects up to 12 points across midnight. During a drag the screen previews the point. |
-| **Power** | Click to toggle filtering. Right-click for 1, 2, 4 or a custom number of hours. The schedule resumes automatically. |
-| **Colour** | Higher points are cooler. The bottom edge removes green and blue for a red-only display, subject to driver limits. Grayscale affects only the Night Light window. |
-| **Tray panel** | Opening the app or clicking its tray icon shows a 500 × 260 panel above the taskbar on the monitor under the pointer. Settings opens in place. Confirm resets within 2.5 seconds. The same button can undo a reset. |
+| **Power** | Click to toggle filtering. Right-click it, or use **Pause**, for 1, 2, 4 or a custom number of hours. The schedule resumes automatically. The tray menu can also pause until morning. |
+| **Colour** | Higher points are cooler. The bottom edge removes green and blue for a red-only display, subject to driver limits. |
+| **Grayscale** | The **Grayscale** button (and *Grayscale screen* in the tray menu) makes the whole desktop black and white on every monitor. It works with or without the warmth, whether Night Light is on, off or paused, and is always off when the app starts. It uses the Windows Magnification API, so it will not turn on while another full-screen color effect is active. |
+| **Tray panel** | Opening the app or clicking its tray icon shows a 750 × 400 panel (smaller if the screen is too small for it, never scrolling) above the taskbar on the monitor under the pointer. Settings opens in place. Confirm resets within 2.5 seconds. The same button can undo a reset. |
 | **Software Dimming** | Smoothly scales display brightness down to 20% alongside color temperature. |
 | **Stays Applied** | Puts the warmth straight back when Windows resets the gamma table (after sleep, unlock, display changes or the screen turning back on), then checks again a few seconds later. It also checks every 5 seconds while the window is open and every minute from the tray. Monitors plugged in later are warmed too. |
-| **System Tray & Autostart** | Closing the window hides Night Light to the system tray by default so your schedule keeps running. In the tray the window's web view is shut down and the schedule runs natively, so Night Light uses about 3 MB of private memory, 5 MB of RAM and one process there (down from ~234 MB / 483 MB and seven), with no timer threads of its own. Optional *Start Night Light when I sign in to Windows* launches straight into the tray without loading the window at all. |
+| **System Tray & Autostart** | Closing the window hides Night Light to the system tray by default so your schedule keeps running. There the panel and its graphics are freed; Night Light has used about 2.5 to 5 MB of private memory in one process (`docs/native-ui-benchmarks.md`), with no timer threads of its own. Optional *Start Night Light when I sign in to Windows* launches straight into the tray without opening the panel. |
 | **Clean Exit** | Automatically restores your baseline display gamma when you quit from the tray or close without tray mode (unless you turn on *Keep warmth active after quitting* in Settings). |
 
 ## Keyboard
 
 | Key | Action |
 |-----|--------|
-| Arrow keys | Move a focused node |
-| Delete or Backspace | Remove a focused node |
+| Tab / Shift+Tab, Enter or Space | Move between controls, use one |
+| Arrow keys | Move a focused point |
+| Insert | Add a point halfway to the next one |
+| Delete or Backspace | Remove a focused point |
 | Ctrl+Z / Ctrl+Y | Undo / redo graph edits |
 | Esc | Cancel the current action, leave Settings or close the panel |
 
 ## Project layout
 
 ```
-src/index.html       markup + toolbar, with __STARTUP__ / __CSS__ / __JS__ injection points
-src/startup.js       early theme apply, runs before the stylesheet
+src/index.html       markup + toolbar, with __CSS__ / __JS__ injection points
 src/app.css          panel, graph and controls
 src/main.js          UI, persistence and desktop integration
 src/curve.js         smooth curve, colour mapping and saved schedule migration
@@ -68,11 +70,13 @@ src/output.js        queued display commands and schedule writes
 build.mjs            bundles + inlines everything into dist/ and dist-standalone/Night Light.html
 serve.mjs            dev-only static server
 tests/               node --test suite
-dist/                index.html + startup.js + app.css + app.js (what Tauri bundles)
+dist/                index.html + app.css + app.js (what Tauri bundles)
 dist-standalone/     Night Light.html — single-file standalone build
 native/              native Win32 + Direct2D app (what the installer ships since 1.4.0)
-src-tauri/           the native shell
-  src/main.rs        Win32 GDI SetDeviceGammaRamp / EnumDisplayDevicesW + exit restoration, tray lifecycle
+src-tauri/           the old Tauri shell and the display code both builds share
+  src/gamma.rs       Win32 GDI SetDeviceGammaRamp / EnumDisplayDevicesW + exit restoration
+  src/engine.rs      reads and writes schedule.json
+  src/main.rs        Tauri window and tray (not shipped since 1.4.0)
   src/schedule.rs    the warmth curve ported from curve.js; runs while the window is closed
   src/ticks.rs       30 s schedule / gamma check timers and sleep/unlock/display wake-ups, on the main thread
   src/schedule_parity.rs  historical test vectors for older saved schedules

@@ -1,7 +1,7 @@
 # Night Light: native UI architecture
 
-Branch `native-ui`. The Tauri build on `main` stays the shipping build until the
-benchmarks in `native-ui-benchmarks.md` are signed off.
+The native build is the shipping app since 1.4.0 (on `main`). The Tauri shell is kept
+only for its installer and updater pipeline; see the last section.
 
 ## Layout of the repo
 
@@ -25,8 +25,9 @@ the Tauri exe, so the installers can swap one for the other).
 | `panel.rs` | The 750 × 400 panel: window, layout, hit-testing, drag logic, keyboard, painting. A port of `index.html` + `app.css` + `main.js`. |
 | `gfx.rs` | Direct2D/DirectWrite factories, the render target (software or hardware), text formats, a small SVG path parser for the icons (`M L H V Q A Z`). |
 | `output.rs` | The display writer thread that exists only while the panel is open. Keeps only the newest request, so dragging never queues stale writes. |
+| `grayscale.rs` | Whole-desktop grayscale (Magnification API colour matrix). Loads `Magnification.dll` on first use. |
 | `system.rs` | Settings path and Start with Windows, identical to the Tauri build. |
-| `update.rs` | Reads `latest.json` from GitHub (WinHTTP) and compares versions. Installing is Phase 5. |
+| `update.rs` | Finds the newest version through the `/releases/latest` redirect (WinHTTP), then downloads, checks and runs the signed installer. |
 
 ## Message loop and threads
 
@@ -34,7 +35,7 @@ One thread runs everything: the tray window, the shared `ticks.rs` timer window 
 the panel all get their messages from one `GetMessageW` loop. Nothing polls.
 
 - Panel closed, Night Light on: `ticks.rs` timers only (30 s schedule, 60 s reassert).
-- Panel closed, Night Light off and every display restored: `ticks::set_idle(true)`
+- Panel closed, Night Light and grayscale off and every display restored: `ticks::set_idle(true)`
   kills every timer. The process wakes only for window messages (tray clicks, display
   changes, sign-in events).
 - Panel open: one extra thread (`gamma-writer`) blocked on a condvar between writes,
@@ -58,12 +59,35 @@ is deferred until the state is released (`Deferred` in `panel.rs`).
 - Destroyed on close: render target, brushes, D2D and DirectWrite factories, the writer
   thread. `ticks.rs` then trims the working set 3 s later.
 
+## Grayscale
+
+A gamma ramp cannot remove colour, so `grayscale.rs` sets a luminance matrix with
+`MagSetFullscreenColorEffect`. Windows applies it to the whole desktop while composing, and the
+warmth ramp tints the result. It is separate from power, pause and the schedule, is not saved,
+and starts off.
+
+- Refuses (with a notice) when another colour effect is already active, or when Windows rejects
+  the call or reads back something else. It is only shown as on when Windows accepted it.
+- Set again after sleep, unlock, screen-on and display changes (`resumed()`); the timers stay on
+  while it is on.
+- Quit, sign-out, the updater and the panic hook all set the identity matrix.
+- Microsoft does not document what happens to the effect when a process is killed. A
+  `grayscale.on` file beside `schedule.json` exists while it is on; a start that finds it clears
+  our matrix if it is still in force.
+- The input transform and magnification level are never touched.
+
+## Damaged settings
+
+`engine::load_schedule` drops only the values it cannot read, copies the original to
+`schedule.bad.json`, and never replaces a file it could not open.
+
 ## DPI
 
 Per-Monitor DPI v2 from the manifest. All layout is in DIPs (the CSS pixel numbers);
 the render target is created at the window's DPI, so Direct2D scales everything.
-`WM_DPICHANGED` resizes the window to the suggested rectangle and resets the render
-target's DPI. Mouse positions are divided by the scale before hit-testing.
+Where 750 × 400 plus margins does not fit the work area, `fit_dpi` draws at a lower DPI, so
+the whole panel is always visible and never scrolls. `WM_DPICHANGED` and `WM_DISPLAYCHANGE` put
+the panel back in its corner and reset the render target's DPI. Mouse positions are divided by the scale before hit-testing.
 
 ## Renderer switch
 
@@ -83,7 +107,7 @@ A lost target (`EndDraw` error) is rebuilt on the next paint.
 | Plateaus, dots, tip, clock pill | `plateaus()`, hit zones and drawing in `panel.rs`, same numbers |
 | Pause dropdown | Drawn inside the panel at the same box (500, 215.6, 235 × 136.4) |
 | Undo/redo, reset confirm then undo, notices | Same rules and texts as `main.js` |
-| Keyboard | Tab / Shift+Tab focus order as the DOM, Enter/Space, arrows on dots (±5 min / ±50 K) and the slider (±2), Delete, Ctrl+Z/Y, Escape chain, Shift+F10 / Menu key on power |
+| Keyboard | Tab / Shift+Tab focus order as the DOM (plus Grayscale), Insert adds a point, Enter/Space, arrows on dots (±5 min / ±50 K) and the slider (±2), Delete, Ctrl+Z/Y, Escape chain, Shift+F10 / Menu key on power |
 
 Tooltips: ported (2026-12-14). One Win32 tooltip over the panel whose text follows the
 mouse (`Panel::tip_at`): power ("Turn Night Light off/on · Right-click for timed

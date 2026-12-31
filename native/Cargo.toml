@@ -1,6 +1,6 @@
 [package]
 name = "night-light-native"
-version = "1.4.0"
+version = "1.4.1"
 description = "Night Light: a circadian screen warmer (native Win32 + Direct2D build)"
 authors = ["Tim"]
 edition = "2021"

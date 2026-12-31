@@ -55,12 +55,11 @@ impl Writer {
                     if applied == Some(req) {
                         continue;
                     }
-                    let Some(ctl) = crate::CONTROLLER.get() else { continue };
-                    let seq = ctl.next_seq();
                     let res = match req {
-                        Request::Warm(k, b) => ctl.apply(seq, effect_multipliers(k, "curve"), b),
-                        Request::Off => ctl.restore(seq),
+                        Request::Warm(k, b) => crate::screen::apply(effect_multipliers(k, "curve"), b),
+                        Request::Off => crate::screen::restore(),
                     };
+                    let Some(res) = res else { continue };
                     if res.stale {
                         continue;
                     }

@@ -1,21 +1,28 @@
-//! Grayscale for the whole desktop, on every monitor.
+//! Grayscale and deep warmth for the whole desktop, on every monitor.
 //!
 //! A gamma ramp maps each channel on its own, so it cannot remove colour. This
 //! uses the Magnification API's full-screen colour matrix instead, which
 //! Windows applies while composing the desktop; the warmth ramp then tints the
 //! gray picture. Only the colour effect is touched, never the magnification
-//! level or the input transform.
+//! level or the input transform. The same matrix carries the part of the warmth
+//! that Windows refuses in a gamma ramp (`set_tint`, see screen.rs).
 //!
-//! Magnification.dll is loaded the first time grayscale is turned on. It is
-//! never on at start and is not saved. Everything runs on the main thread
-//! except `emergency_off` (the panic hook).
+//! Magnification.dll is loaded the first time the matrix is needed. Grayscale
+//! is never on at start and is not saved.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 use windows::core::{s, w, BOOL};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, MSG, PM_NOREMOVE, WM_APP, WM_QUIT,
+};
 
 /// `MAGCOLOREFFECT`: a 5 × 5 matrix, row vector `[r g b a 1]` times matrix.
 type Matrix = [f32; 25];
@@ -37,6 +44,25 @@ const GRAY: Matrix = [
     0.0, 0.0, 0.0, 1.0, 0.0, //
     0.0, 0.0, 0.0, 0.0, 1.0,
 ];
+
+/// Grayscale (or not), then each channel scaled by `tint`.
+fn matrix(gray: bool, tint: [f32; 3]) -> Matrix {
+    let mut m = if gray { GRAY } else { IDENTITY };
+    for (c, t) in tint.iter().enumerate() {
+        for row in 0..3 {
+            m[row * 5 + c] *= t;
+        }
+    }
+    m
+}
+
+/// True for any matrix this app could have set (or none at all).
+fn ours(m: &Matrix) -> bool {
+    let scale = |v: f32| v.clamp(0.0, 1.0);
+    let plain = matrix(false, [scale(m[0]), scale(m[6]), scale(m[12])]);
+    let gray = matrix(true, std::array::from_fn(|c| scale(m[5 + c] / GRAY[5])));
+    same(m, &plain) || same(m, &gray) || same(m, &[0.0; 25])
+}
 
 fn same(a: &Matrix, b: &Matrix) -> bool {
     a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01)
@@ -72,71 +98,92 @@ trait Api {
 
 struct Switch<A: Api> {
     api: A,
+    /// Grayscale is on.
     on: bool,
+    tint: [f32; 3],
+    /// The API is initialised and our matrix is in force.
+    active: bool,
 }
 
 impl<A: Api> Switch<A> {
     fn turn_on(&mut self) -> Result<(), Error> {
-        if self.on {
+        self.change(true, self.tint)
+    }
+
+    fn turn_off(&mut self) -> Result<(), Error> {
+        self.change(false, self.tint)
+    }
+
+    fn change(&mut self, gray: bool, tint: [f32; 3]) -> Result<(), Error> {
+        if (gray, tint) == (self.on, self.tint) {
             return Ok(());
         }
-        if !self.api.init() {
-            return Err(Error::Unavailable);
+        if !gray && tint == [1.0; 3] {
+            if self.active {
+                if !self.api.set(&IDENTITY) {
+                    return Err(Error::StuckOn);
+                }
+                self.api.uninit();
+            }
+        } else {
+            if !self.active {
+                if !self.api.init() {
+                    return Err(Error::Unavailable);
+                }
+                if self.api.get().is_some_and(|m| !ours(&m)) {
+                    self.api.uninit();
+                    return Err(Error::Busy);
+                }
+            }
+            if !self.write(&matrix(gray, tint)) {
+                if self.active {
+                    self.api.set(&matrix(self.on, self.tint));
+                } else {
+                    self.api.set(&IDENTITY);
+                    self.api.uninit();
+                }
+                return Err(if self.on && !gray { Error::StuckOn } else { Error::Unavailable });
+            }
         }
-        // An all-zero answer is "nothing set", not a real effect.
-        let foreign = |m: Matrix| !same(&m, &IDENTITY) && !same(&m, &GRAY) && !same(&m, &[0.0; 25]);
-        if self.api.get().is_some_and(foreign) {
-            self.api.uninit();
-            return Err(Error::Busy);
-        }
-        if !self.write_gray() {
-            self.api.set(&IDENTITY);
-            self.api.uninit();
-            return Err(Error::Unavailable);
-        }
-        self.on = true;
+        self.active = gray || tint != [1.0; 3];
+        (self.on, self.tint) = (gray, tint);
         Ok(())
     }
 
     /// True only if Windows took it and does not report something else.
-    fn write_gray(&mut self) -> bool {
-        self.api.set(&GRAY) && self.api.get().map_or(true, |m| same(&m, &GRAY))
-    }
-
-    fn turn_off(&mut self) -> Result<(), Error> {
-        if !self.on {
-            return Ok(());
-        }
-        if !self.api.set(&IDENTITY) {
-            return Err(Error::StuckOn);
-        }
-        self.api.uninit();
-        self.on = false;
-        Ok(())
+    fn write(&mut self, want: &Matrix) -> bool {
+        self.api.set(want) && self.api.get().map_or(true, |m| same(&m, want))
     }
 
     /// After sleep, unlock or a display change: put the effect on again.
     fn reapply(&mut self) -> Result<(), Error> {
-        if !self.on || self.write_gray() {
+        if !self.active || self.write(&matrix(self.on, self.tint)) {
             return Ok(());
         }
-        self.turn_off()?;
+        self.change(false, [1.0; 3])?;
         Err(Error::Unavailable)
+    }
+
+    /// Puts the effect back if Windows dropped it; another program's is left alone.
+    fn restore_dropped(&mut self) {
+        if self.active && self.api.get().is_some_and(|m| same(&m, &IDENTITY) || same(&m, &[0.0; 25])) {
+            self.api.set(&matrix(self.on, self.tint));
+        }
     }
 
     /// Exit: whatever happens, ask for normal colours and let go.
     fn finish(&mut self) {
-        if self.on {
+        if self.active {
             self.api.set(&IDENTITY);
             self.api.uninit();
-            self.on = false;
+            (self.on, self.tint, self.active) = (false, [1.0; 3], false);
         }
     }
 
     /// Start after a crash: clears our own effect if Windows kept it.
     fn clear_leftover(&mut self) {
         if self.api.init() {
-            if self.api.get().is_some_and(|m| same(&m, &GRAY)) {
+            if self.api.get().is_some_and(|m| ours(&m)) {
                 self.api.set(&IDENTITY);
             }
             self.api.uninit();
@@ -189,25 +236,92 @@ impl Api for Magnification {
     }
 }
 
-static SWITCH: Mutex<Switch<Magnification>> = Mutex::new(Switch { api: Magnification, on: false });
-/// A copy of the state that can be read without the lock (painting, the panic hook).
-static ON: AtomicBool = AtomicBool::new(false);
+type Job = Box<dyn FnOnce(&mut Switch<Magnification>) + Send>;
 
-fn with<T>(f: impl FnOnce(&mut Switch<Magnification>) -> T) -> T {
-    let mut s = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
-    let out = f(&mut s);
-    ON.store(s.on, Ordering::SeqCst);
-    out
+/// Windows only takes the matrix from the thread that initialised the API, and
+/// it is asked for by both the UI and the gamma writer. So one thread owns it,
+/// and that thread exists only while the matrix is in force.
+struct Worker {
+    jobs: Sender<Job>,
+    thread_id: u32,
+    thread: JoinHandle<()>,
 }
 
-/// Exists while grayscale is on, so a start after a crash knows to check.
+impl Worker {
+    fn start() -> Option<Worker> {
+        let (jobs, inbox) = channel::<Job>();
+        let (ready, started) = channel();
+        let thread = std::thread::Builder::new()
+            .name("colour-matrix".into())
+            .stack_size(256 * 1024)
+            .spawn(move || unsafe {
+                let mut msg = MSG::default();
+                // Creates the message queue, so that posts to this thread arrive.
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                let _ = ready.send(GetCurrentThreadId());
+                let mut switch = Switch { api: Magnification, on: false, tint: [1.0; 3], active: false };
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                    while let Ok(job) = inbox.try_recv() {
+                        job(&mut switch);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Worker { jobs, thread_id: started.recv().ok()?, thread })
+    }
+
+    fn send(&self, job: Job) -> bool {
+        self.jobs.send(job).is_ok()
+            && unsafe { PostThreadMessageW(self.thread_id, WM_APP, WPARAM(0), LPARAM(0)) }.is_ok()
+    }
+
+    fn stop(self) {
+        if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+            let _ = self.thread.join();
+        }
+    }
+}
+
+static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
+/// A copy of the state that can be read without the lock (painting, the panic hook).
+static ON: AtomicBool = AtomicBool::new(false);
+/// The same for the matrix being in force (grayscale, warmth or both).
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Runs `f` on the matrix thread and waits for it. `None`: the thread is not there.
+fn with<T: Send + 'static>(f: impl FnOnce(&mut Switch<Magnification>) -> T + Send + 'static) -> Option<T> {
+    let mut slot = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Worker::start();
+    }
+    let (tx, rx) = channel();
+    let sent = slot.as_ref()?.send(Box::new(move |s| {
+        let out = f(s);
+        let _ = tx.send((out, s.on, s.active));
+    }));
+    let answer = if sent { rx.recv().ok() } else { None };
+    let (on, active) = answer.as_ref().map_or((false, false), |a| (a.1, a.2));
+    if !active {
+        if let Some(w) = slot.take() {
+            w.stop();
+        }
+    }
+    ON.store(on, Ordering::SeqCst);
+    if ACTIVE.swap(active, Ordering::SeqCst) != active {
+        sync_marker(active);
+    }
+    answer.map(|a| a.0)
+}
+
+/// Exists while the matrix is in force, so a start after a crash knows to check.
 fn marker() -> Option<PathBuf> {
     crate::system::schedule_path().map(|p| p.with_file_name("grayscale.on"))
 }
 
-fn sync_marker() {
+fn sync_marker(active: bool) {
     if let Some(p) = marker() {
-        if is_on() {
+        if active {
             if let Some(dir) = p.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
@@ -222,42 +336,70 @@ pub fn is_on() -> bool {
     ON.load(Ordering::SeqCst)
 }
 
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::SeqCst)
+}
+
+pub fn has_tint() -> bool {
+    is_active() && with(|s| s.tint != [1.0; 3]).unwrap_or(false)
+}
+
 pub fn set(on: bool) -> Result<(), Error> {
-    let res = with(|s| if on { s.turn_on() } else { s.turn_off() });
-    sync_marker();
-    res
+    if !on && !is_active() {
+        return Ok(());
+    }
+    with(move |s| if on { s.turn_on() } else { s.turn_off() }).unwrap_or(Err(Error::Unavailable))
+}
+
+/// Scales the red, green and blue of the whole desktop; `[1.0; 3]` is off.
+pub fn set_tint(tint: [f32; 3]) -> Result<(), Error> {
+    if tint == [1.0; 3] && !is_active() {
+        return Ok(());
+    }
+    with(move |s| s.change(s.on, tint)).unwrap_or(Err(Error::Unavailable))
 }
 
 pub fn reapply() -> Result<(), Error> {
-    if !is_on() {
+    if !is_active() {
         return Ok(());
     }
-    let res = with(|s| s.reapply());
-    if !is_on() {
-        sync_marker();
+    with(|s| s.reapply()).unwrap_or(Err(Error::Unavailable))
+}
+
+pub fn restore_dropped() {
+    if is_active() {
+        with(|s| s.restore_dropped());
     }
-    res
 }
 
 pub fn shutdown() {
-    if is_on() {
+    if is_active() {
         with(|s| s.finish());
-        sync_marker();
     }
 }
 
-/// From the panic hook: no locks, no clean-up, just normal colours.
+/// From the panic hook: never blocks for long, no clean-up, just normal colours.
 pub fn emergency_off() {
-    if is_on() {
-        Magnification.set(&IDENTITY);
+    // The direct call only works if it is the matrix thread that panicked.
+    if is_active() && !Magnification.set(&IDENTITY) {
+        if let Ok(slot) = WORKER.try_lock() {
+            let (tx, rx) = channel();
+            let job: Job = Box::new(move |s| {
+                s.finish();
+                let _ = tx.send(());
+            });
+            if slot.as_ref().is_some_and(|w| w.send(job)) {
+                let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
+            }
+        }
     }
 }
 
-/// At start: if the last run died with grayscale on, make sure it is gone.
+/// At start: if the last run died with the matrix on, make sure it is gone.
 pub fn recover() {
     if marker().is_some_and(|p| p.exists()) {
         with(|s| s.clear_leftover());
-        sync_marker();
+        sync_marker(false);
     }
 }
 
@@ -280,6 +422,8 @@ mod tests {
         Switch {
             api: Mock { ready: false, effect: IDENTITY, init_ok: true, set_ok: true, readable: true, ignores_writes: false, inits: 0 },
             on: false,
+            tint: [1.0; 3],
+            active: false,
         }
     }
 
@@ -400,5 +544,58 @@ mod tests {
         s.api.effect = GRAY;
         s.clear_leftover();
         assert_eq!((s.on, s.api.effect, s.api.inits), (false, IDENTITY, 0));
+    }
+
+    #[test]
+    fn warmth_and_grayscale_share_the_matrix() {
+        let warm = [1.0, 0.6, 0.0];
+        let mut s = mock();
+        s.change(false, warm).unwrap();
+        assert_eq!(apply(&s.api.effect, [1.0; 3]), warm);
+        s.turn_on().unwrap();
+        assert!(same(&s.api.effect, &matrix(true, warm)) && s.api.inits == 1);
+        s.change(true, [1.0; 3]).unwrap();
+        assert!(s.on && same(&s.api.effect, &GRAY));
+        s.change(true, warm).unwrap();
+        s.turn_off().unwrap();
+        assert!(!s.on && s.active && same(&s.api.effect, &matrix(false, warm)));
+        s.api.effect = IDENTITY; // Windows dropped it
+        s.restore_dropped();
+        assert!(same(&s.api.effect, &matrix(false, warm)));
+        s.change(false, [1.0; 3]).unwrap();
+        assert_eq!((s.active, s.api.effect, s.api.inits), (false, IDENTITY, 0));
+    }
+
+    #[test]
+    fn only_our_own_matrices_are_recognised() {
+        for tint in [[1.0; 3], [1.0, 0.3, 0.0], [0.4, 0.2, 0.1]] {
+            assert!(ours(&matrix(false, tint)) && ours(&matrix(true, tint)));
+        }
+        let mut inverted = IDENTITY;
+        inverted[0] = -1.0;
+        assert!(!ours(&inverted));
+    }
+
+    /// Changes the real screen for a moment: `cargo test live_ -- --ignored`.
+    /// Fails if a colour effect is already on.
+    #[test]
+    #[ignore]
+    fn live_any_thread_can_set_the_matrix() {
+        let warm = |blue: f32| matrix(false, [1.0, 0.6, blue]);
+        let seen = || with(|s| s.api.get()).unwrap().unwrap();
+        set_tint([1.0, 0.6, 0.3]).unwrap();
+        assert!(is_active() && same(&seen(), &warm(0.3)));
+        std::thread::spawn(|| set_tint([1.0, 0.6, 0.0]).unwrap()).join().unwrap();
+        assert!(same(&seen(), &warm(0.0)));
+        set(true).unwrap();
+        assert!(same(&seen(), &matrix(true, [1.0, 0.6, 0.0])));
+        set(false).unwrap();
+        set_tint([1.0; 3]).unwrap();
+        assert!(!is_active() && WORKER.lock().unwrap().is_none());
+        with(|s| {
+            assert!(s.api.init() && same(&s.api.get().unwrap(), &IDENTITY));
+            s.api.uninit();
+        })
+        .unwrap();
     }
 }

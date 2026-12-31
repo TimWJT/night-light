@@ -20,6 +20,7 @@ mod gamma;
 mod gfx;
 mod grayscale;
 mod output;
+mod screen;
 mod panel;
 #[path = "../../src-tauri/src/schedule.rs"]
 mod schedule;
@@ -153,7 +154,7 @@ fn run_engine(force: bool) {
     if PANEL_OPEN.load(Ordering::SeqCst) {
         return;
     }
-    let (Some(engine), Some(ctl)) = (ENGINE.get(), CONTROLLER.get()) else { return };
+    let Some(engine) = ENGINE.get() else { return };
     let Some(cfg) = engine.cfg.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return };
     let target = schedule::evaluate(&cfg, &schedule::system_clock());
     let key = target.key();
@@ -161,12 +162,12 @@ fn run_engine(force: bool) {
     if !force && last.as_deref() == Some(key.as_str()) {
         return;
     }
-    let seq = ctl.next_seq();
     let res = if target.paused {
-        ctl.restore(seq)
+        screen::restore()
     } else {
-        ctl.apply(seq, effect_multipliers(target.kelvin, &target.effect), target.brightness)
+        screen::apply(effect_multipliers(target.kelvin, &target.effect), target.brightness)
     };
+    let Some(res) = res else { return };
     if !res.stale {
         *last = Some(key);
     }
@@ -176,7 +177,7 @@ fn run_engine(force: bool) {
 }
 
 /// Suspends every timer when Night Light is off indefinitely, the panel is
-/// closed, grayscale is off and every display is back on its own ramp.
+/// closed, the colour matrix is off and every display is back on its own ramp.
 fn sync_idle() {
     if PANEL_OPEN.load(Ordering::SeqCst) {
         ticks::set_idle(false);
@@ -185,7 +186,7 @@ fn sync_idle() {
     let c = cfg();
     let off = !c.enabled && c.pause_until == 0.0;
     let clean = CONTROLLER.get().map_or(false, |ctl| ctl.is_clean_off());
-    ticks::set_idle(off && clean && !grayscale::is_on());
+    ticks::set_idle(off && clean && !grayscale::is_active());
 }
 
 pub(crate) fn schedule_tick() {
@@ -198,7 +199,7 @@ pub(crate) fn schedule_tick() {
 
 pub(crate) fn reassert_tick() {
     let Some(ctl) = CONTROLLER.get() else { return };
-    ctl.reassert();
+    screen::reassert();
     if let Some(status) = ctl.take_status_change() {
         panel::gamma_status(&status.result);
     }
@@ -212,6 +213,10 @@ pub(crate) fn resumed() {
     if let Err(e) = grayscale::reapply() {
         panel::notify(e.text());
         panel::refresh();
+        // The warmth's share of the matrix went with it: write it again.
+        if let Some(e) = ENGINE.get() {
+            *e.last_key.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
     schedule_tick();
     reassert_tick();
@@ -404,10 +409,7 @@ pub fn post_quit() {
 /// Restores the displays (unless "keep warmth after quitting") and exits.
 pub fn quit() {
     panel::close(false);
-    grayscale::shutdown();
-    if let Some(ctl) = CONTROLLER.get() {
-        ctl.shutdown();
-    }
+    screen::shutdown(cfg().keep_on_close);
     remove_tray();
     unsafe { PostQuitMessage(0) };
 }
@@ -450,10 +452,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wp.0 != 0 {
-                grayscale::shutdown();
-                if let Some(ctl) = CONTROLLER.get() {
-                    ctl.shutdown();
-                }
+                screen::shutdown(cfg().keep_on_close);
             }
             LRESULT(0)
         }
@@ -580,10 +579,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
     }
-    grayscale::shutdown();
-    if let Some(ctl) = CONTROLLER.get() {
-        ctl.shutdown();
-    }
+    screen::shutdown(crate::cfg().keep_on_close);
 }
 
 #[cfg(test)]

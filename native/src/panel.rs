@@ -462,6 +462,25 @@ pub fn drop_spare() -> bool {
     true
 }
 
+/// The tray menu's update item.
+pub fn update_label() -> String {
+    match &*FOUND_UPDATE.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(v) => format!("Install version {v}"),
+        None => "Check for updates".into(),
+    }
+}
+
+/// Opens the panel where updates are shown and does what the button there does.
+pub fn open_updates() {
+    open();
+    with_panel(|p| {
+        p.settings(true);
+        p.advanced(true);
+        p.check_updates(false);
+    });
+    run_deferred();
+}
+
 /// Closes the panel (to the tray) and frees everything it held.
 pub fn close(by_focus: bool) {
     crate::log(&format!("panel: close by_focus={by_focus}"));

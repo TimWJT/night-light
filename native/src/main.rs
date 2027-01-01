@@ -76,6 +76,7 @@ const CMD_HOUR: usize = 3;
 const CMD_MORNING: usize = 4;
 const CMD_QUIT: usize = 5;
 const CMD_GRAY: usize = 6;
+const CMD_UPDATE: usize = 7;
 
 thread_local! {
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
@@ -348,6 +349,7 @@ fn tray_menu() {
         let checked = if grayscale::is_on() { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | checked, CMD_GRAY, w!("Grayscale screen"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        add(CMD_UPDATE, &panel::update_label());
         add(CMD_QUIT, "Quit Night Light");
         let _ = SetMenuDefaultItem(menu, CMD_OPEN as u32, 0);
         let mut p = POINT::default();
@@ -361,6 +363,7 @@ fn tray_menu() {
             CMD_OPEN => panel::open(),
             CMD_POWER | CMD_HOUR | CMD_MORNING => tray_action(cmd.0 as usize),
             CMD_GRAY => toggle_grayscale(),
+            CMD_UPDATE => panel::open_updates(),
             CMD_QUIT => quit(),
             _ => {}
         }

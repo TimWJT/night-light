@@ -237,6 +237,8 @@ struct Panel {
 
 thread_local! {
     static PANEL: RefCell<Option<Box<Panel>>> = const { RefCell::new(None) };
+    /// A hidden panel made ready by `prepare`, for the next `open`.
+    static SPARE: RefCell<Option<Box<Panel>>> = const { RefCell::new(None) };
     /// Work that must run with the panel not borrowed (it re-enters the window procedure).
     static DEFERRED: RefCell<Vec<Deferred>> = const { RefCell::new(Vec::new()) };
     static PENDING_NOTICE: RefCell<Option<String>> = const { RefCell::new(None) };
@@ -314,14 +316,69 @@ pub fn open() {
         }
         return;
     }
+    let Some(mut panel) = take_spare().or_else(build) else { return };
+    let hwnd = panel.hwnd;
+    let raw = hwnd.0 as isize;
+    unsafe {
+        // The spare may have been built for another monitor, scale or settings.
+        let (dpi, area) = pointer_monitor();
+        let (dpi, x, y, w, h) = place(dpi, &area);
+        panel.dpi = dpi;
+        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        panel.resize();
+        panel.ui = Ui::from_settings();
+        panel.writer = Some(Writer::start(move || {
+            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_GAMMA, WPARAM(0), LPARAM(0));
+        }));
+        PANEL.with(|p| *p.borrow_mut() = Some(panel));
+        HWND_PANEL.store(raw, Ordering::SeqCst);
+        PANEL_OPEN.store(true, Ordering::SeqCst);
+        crate::ticks::webview_changed(true);
+        // Hidden by the compositor until the first frame is drawn: no blank flash.
+        cloak(hwnd, true);
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        let _ = UpdateWindow(hwnd);
+        cloak(hwnd, false);
+        let _ = SetForegroundWindow(hwnd);
+        // The display write waits until the panel is up, so it cannot hold up the first frame.
+        with_panel(|p| {
+            p.arm_resume_timer();
+            p.draw();
+        });
+        if let Some(p0) = with_panel(|p| p.ui.points.first().copied()).flatten() {
+            let s = dpi as f32 / 96.0;
+            crate::log(&format!("dot0 {} {}", (x_of(p0.t) * s).round(), (y_of(p0.k) * s).round()));
+        }
+        crate::log(&format!("panel: shown {w}x{h} at {x},{y} dpi {dpi} visible={}", IsWindowVisible(hwnd).as_bool()));
+        // Only installed copies check by themselves (not dev builds or copied exes).
+        if cfg().update_on_start && !AUTO_CHECKED.load(Ordering::SeqCst) && update::installed() {
+            SetTimer(Some(hwnd), T_UPDATE, 4000, None);
+        }
+    }
+    run_deferred();
+}
+
+unsafe fn cloak(hwnd: HWND, on: bool) {
+    let on = windows::core::BOOL::from(on);
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &on as *const _ as *const _, 4);
+}
+
+/// Scale and work area of the monitor under the pointer.
+unsafe fn pointer_monitor() -> (u32, RECT) {
+    let mut cur = POINT::default();
+    let _ = GetCursorPos(&mut cur);
+    let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY);
+    let (mut dpi, mut dpi_y) = (96u32, 96u32);
+    let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+    (dpi, work_area(mon))
+}
+
+/// A hidden panel window with its graphics, not yet driving the display.
+fn build() -> Option<Box<Panel>> {
     register_class();
     unsafe {
-        let mut cur = POINT::default();
-        let _ = GetCursorPos(&mut cur);
-        let mon = MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY);
-        let (mut dpi, mut dpi_y) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-        let (dpi, x, y, w, h) = place(dpi, &work_area(mon));
+        let (dpi, area) = pointer_monitor();
+        let (dpi, x, y, w, h) = place(dpi, &area);
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW,
             CLASS,
@@ -337,7 +394,7 @@ pub fn open() {
             None,
         ) else {
             crate::log(&format!("panel: CreateWindowExW failed: {:?}", windows::core::Error::from_thread()));
-            return;
+            return None;
         };
         // Native rounded corners and shadow (Windows 11), dark border.
         let round = DWMWCP_ROUND;
@@ -348,53 +405,61 @@ pub fn open() {
         let _ = DwmExtendFrameIntoClientArea(hwnd, &m);
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE);
 
-        let gfx = Gfx::new();
-        if let Err(e) = &gfx {
-            crate::log(&format!("panel: Gfx::new failed: {e:?}"));
-        }
-        let Ok(gfx) = gfx else {
-            let _ = DestroyWindow(hwnd);
-            return;
+        let gfx = match Gfx::new() {
+            Ok(gfx) => gfx,
+            Err(e) => {
+                crate::log(&format!("panel: Gfx::new failed: {e:?}"));
+                let _ = DestroyWindow(hwnd);
+                return None;
+            }
         };
-        let raw = hwnd.0 as isize;
-        let writer = Writer::start(move || {
-            let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_GAMMA, WPARAM(0), LPARAM(0));
-        });
-        let panel = Panel {
+        Some(Box::new(Panel {
             hwnd,
             dpi,
             backend: Backend::from_env(),
             gfx,
             rt: None,
             brush: None,
-            writer: Some(writer),
+            writer: None,
             tracking: false,
             tip: make_tooltip(hwnd),
             tip_text: vec![0],
             ui: Ui::from_settings(),
-        };
-        PANEL.with(|p| *p.borrow_mut() = Some(Box::new(panel)));
-        HWND_PANEL.store(raw, Ordering::SeqCst);
-        PANEL_OPEN.store(true, Ordering::SeqCst);
-        crate::ticks::webview_changed(true);
-        with_panel(|p| {
-            p.arm_resume_timer();
-            p.draw();
-        });
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = UpdateWindow(hwnd);
-        if let Some(p0) = with_panel(|p| p.ui.points.first().copied()).flatten() {
-            let s = dpi as f32 / 96.0;
-            crate::log(&format!("dot0 {} {}", (x_of(p0.t) * s).round(), (y_of(p0.k) * s).round()));
-        }
-        crate::log(&format!("panel: shown {w}x{h} at {x},{y} dpi {dpi} visible={}", IsWindowVisible(hwnd).as_bool()));
-        // Only installed copies check by themselves (not dev builds or copied exes).
-        if cfg().update_on_start && !AUTO_CHECKED.load(Ordering::SeqCst) && update::installed() {
-            SetTimer(Some(hwnd), T_UPDATE, 4000, None);
-        }
+        }))
     }
-    run_deferred();
+}
+
+/// The pointer reached the tray icon: a click may follow. Builds the panel
+/// hidden and draws it once, so the slow part (loading Direct2D and fonts, and
+/// memory Windows paged out) is over before the click. False if there is
+/// nothing to drop later.
+pub fn prepare() -> bool {
+    if PANEL_OPEN.load(Ordering::SeqCst) {
+        return false;
+    }
+    if SPARE.with(|s| s.borrow().is_some()) {
+        return true;
+    }
+    let Some(mut panel) = build() else { return false };
+    panel.paint();
+    SPARE.with(|s| *s.borrow_mut() = Some(panel));
+    true
+}
+
+fn take_spare() -> Option<Box<Panel>> {
+    let panel = SPARE.with(|s| s.borrow_mut().take())?;
+    unsafe { IsWindow(Some(panel.hwnd)) }.as_bool().then_some(panel)
+}
+
+/// Frees a prepared panel that was not opened. True if there was one.
+pub fn drop_spare() -> bool {
+    let Some(panel) = take_spare() else { return false };
+    let hwnd = panel.hwnd;
+    drop(panel);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    true
 }
 
 /// Closes the panel (to the tray) and frees everything it held.

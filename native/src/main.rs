@@ -63,6 +63,12 @@ const WM_APP_QUIT: u32 = WM_APP + 3;
 /// The settings changed: update the tray tip.
 const WM_APP_TIP: u32 = WM_APP + 4;
 const TIMER_TRAY: usize = 1;
+/// Frees a panel prepared on hover that no click opened.
+const TIMER_SPARE: usize = 2;
+const SPARE_MS: u32 = 5000;
+/// A panel closed by the same press that is now on the tray icon closed at most
+/// this long before the press was reported.
+const SAME_PRESS_MS: u64 = 350;
 
 const CMD_OPEN: usize = 1;
 const CMD_POWER: usize = 2;
@@ -78,6 +84,8 @@ thread_local! {
     /// the focus does not reopen it at once. (Not wall-clock time: setting the
     /// clock back would leave the tray icon dead until it caught up.)
     static LAST_DISMISS: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    /// When the left button last went down on the tray icon.
+    static TRAY_DOWN: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
     /// The second press of a double-click on the tray icon has been seen.
     static TRAY_DOUBLE: Cell<bool> = const { Cell::new(false) };
     static TRAY_TIP: RefCell<String> = const { RefCell::new(String::new()) };
@@ -384,13 +392,24 @@ fn tray_action(cmd: usize) {
     }
 }
 
+/// Pressing the tray icon takes the focus, which closes an open panel; the
+/// release must not open it again. A close from an earlier click does not count,
+/// so a quick click on the icon after it still opens the panel.
+fn closed_by_this_click(closed: Option<std::time::Instant>, down: Option<std::time::Instant>) -> bool {
+    let Some(closed) = closed else { return false };
+    match down {
+        Some(down) => closed + std::time::Duration::from_millis(SAME_PRESS_MS) > down,
+        None => closed.elapsed().as_millis() < 600,
+    }
+}
+
 /// Left-clicking the tray icon opens the panel, or closes it when open.
 fn toggle_panel() {
     if PANEL_OPEN.load(Ordering::SeqCst) {
         panel::close(true);
         return;
     }
-    if LAST_DISMISS.with(|t| t.get()).is_some_and(|t| t.elapsed().as_millis() < 600) {
+    if closed_by_this_click(LAST_DISMISS.with(|t| t.get()), TRAY_DOWN.with(|t| t.take())) {
         return;
     }
     panel::open();
@@ -409,6 +428,7 @@ pub fn post_quit() {
 /// Restores the displays (unless "keep warmth after quitting") and exits.
 pub fn quit() {
     panel::close(false);
+    panel::drop_spare();
     screen::shutdown(cfg().keep_on_close);
     remove_tray();
     unsafe { PostQuitMessage(0) };
@@ -418,6 +438,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     match msg {
         WM_TRAY => {
             match lp.0 as u32 {
+                WM_MOUSEMOVE => {
+                    if panel::prepare() {
+                        SetTimer(Some(hwnd), TIMER_SPARE, SPARE_MS, None);
+                    }
+                }
+                WM_LBUTTONDOWN => TRAY_DOWN.with(|d| d.set(Some(std::time::Instant::now()))),
                 // A double-click opens the panel; its second click must not close it again.
                 WM_LBUTTONDBLCLK => TRAY_DOUBLE.with(|d| d.set(true)),
                 WM_LBUTTONUP if TRAY_DOUBLE.with(|d| d.replace(false)) => panel::open(),
@@ -446,6 +472,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             });
             if add_tray() || tries >= 30 {
                 let _ = KillTimer(Some(hwnd), TIMER_TRAY);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_SPARE => {
+            let _ = KillTimer(Some(hwnd), TIMER_SPARE);
+            if panel::drop_spare() {
+                ticks::trim_soon();
             }
             LRESULT(0)
         }
@@ -585,6 +618,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_click_that_closed_the_panel_is_ignored() {
+        let now = std::time::Instant::now();
+        let ms = |n| std::time::Duration::from_millis(n);
+        assert!(!closed_by_this_click(None, Some(now)));
+        assert!(closed_by_this_click(Some(now), Some(now + ms(20))), "closed by the press itself");
+        assert!(closed_by_this_click(Some(now + ms(20)), Some(now)), "close seen after the press");
+        assert!(!closed_by_this_click(Some(now), Some(now + ms(400))), "a later click opens");
+        assert!(closed_by_this_click(Some(now), None), "no press seen: the old time limit");
+    }
 
     #[test]
     fn the_tray_tip_says_what_the_screen_is_doing() {

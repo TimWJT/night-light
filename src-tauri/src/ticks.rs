@@ -13,7 +13,8 @@
 // - After the webview goes away, unused memory is handed back to Windows.
 
 #[cfg(target_os = "windows")]
-pub use win::{set_idle, start, webview_changed};
+#[allow(unused_imports)]
+pub use win::{set_idle, start, trim_soon, webview_changed};
 
 #[cfg(not(target_os = "windows"))]
 pub use fallback::{set_idle, start, webview_changed};
@@ -177,6 +178,17 @@ mod win {
         if hwnd != 0 {
             // SAFETY: posting to our own window; harmless if it is gone.
             unsafe { PostMessageW(hwnd, WM_APP_IDLE, idle as usize, 0) };
+        }
+    }
+
+    /// Hands memory back in a few seconds, unless the panel is open by then.
+    /// (The Tauri build, which shares this file, has no use for it.)
+    #[allow(dead_code)]
+    pub fn trim_soon() {
+        let hwnd = HWND.load(Ordering::SeqCst);
+        if hwnd != 0 && !ALIVE.load(Ordering::SeqCst) {
+            // SAFETY: our own window.
+            unsafe { SetTimer(hwnd, T_TRIM, TRIM_DELAY_MS, std::ptr::null()) };
         }
     }
 
